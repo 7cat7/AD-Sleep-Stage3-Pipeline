@@ -119,8 +119,14 @@ def clean_chunk(
         errors="coerce",
     )
     out["BP"] = pd.to_numeric(df[colmap["BP"]], errors="coerce")
-    out["A1"] = df[colmap["A1"]].astype(str).str.strip().str.upper()
-    out["A2"] = df[colmap["A2"]].astype(str).str.strip().str.upper()
+    # Oxford BIG40 uses a2 as the effect allele and a1 as the reference/other allele
+    is_big40_schema = colmap.get("P", "").lower() == "pval(-log10)"
+    if is_big40_schema:
+        out["A1"] = df[colmap["A2"]].astype(str).str.strip().str.upper()
+        out["A2"] = df[colmap["A1"]].astype(str).str.strip().str.upper()
+    else:
+        out["A1"] = df[colmap["A1"]].astype(str).str.strip().str.upper()
+        out["A2"] = df[colmap["A2"]].astype(str).str.strip().str.upper()
 
     p_col = colmap["P"]
     if p_col.lower() in {"neg_log_10_p_value", "pval(-log10)"}:
