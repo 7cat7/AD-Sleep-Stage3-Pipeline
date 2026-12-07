@@ -53,16 +53,16 @@ COL_ALIASES = {
         "alt", "ALT", "EA", "Allele1", "allele1", "tested_allele",
     ],
     "A2": [
-        "hm_other_allele", "A2", "OTHER_ALLELE", "other_allele", "ALLELE0", "allele0",
+        "hm_other_allele", "A2", "OTHER_ALLELE", "other_allele", "ALLELE0", "allele0", "a0", "A0",
         "Non_Effect_allele", "non_effect_allele", "ref", "REF", "NEA", "Allele2", "allele2",
     ],
-    "BETA": ["hm_beta", "BETA", "beta", "EFFECT", "Effect", "b", "logOR", "LOGOR"],
+    "BETA": ["hm_beta", "BETA", "beta", "beta1", "BETA1", "EFFECT", "Effect", "b", "logOR", "LOGOR"],
     "OR": ["hm_odds_ratio", "OR", "odds_ratio", "OddsRatio"],
     "SE": ["SE", "se", "standard_error", "sebeta", "LOGOR_SE", "logor_se", "StdErr", "STDERR", "se_gc"],
     "Z": ["Z", "Zscore", "zscore", "z_score", "Z_STAT", "z"],
     "P": [
         "P", "p_value", "Pvalue", "PVAL", "pval", "P_VALUE", "P-value",
-        "P_BOLT_LMM", "P_BOLT_LMM_INF", "P_LINREG", "p", "neg_log_10_p_value",
+        "P_BOLT_LMM", "P_BOLT_LMM_INF", "P_LINREG", "p", "neg_log_10_p_value", "pval(-log10)",
     ],
     "EAF": [
         "hm_effect_allele_frequency", "EAF", "effect_allele_frequency", "A1FREQ", "a1freq",
@@ -73,8 +73,13 @@ COL_ALIASES = {
 }
 
 
+def is_gzip_file(path: Path) -> bool:
+    with open(path, "rb") as fh:
+        return fh.read(2) == b"\x1f\x8b"
+
+
 def detect_delimiter(path: Path) -> str:
-    opener = gzip.open if str(path).endswith(".gz") else open
+    opener = gzip.open if is_gzip_file(path) else open
     with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
         header = fh.readline()
     if "\t" in header:
@@ -118,7 +123,7 @@ def clean_chunk(
     out["A2"] = df[colmap["A2"]].astype(str).str.strip().str.upper()
 
     p_col = colmap["P"]
-    if p_col.lower() == "neg_log_10_p_value":
+    if p_col.lower() in {"neg_log_10_p_value", "pval(-log10)"}:
         neg_log_p = pd.to_numeric(df[p_col], errors="coerce")
         out["P"] = np.power(10.0, -neg_log_p)
     else:
@@ -228,7 +233,8 @@ def harmonize_gwas(
 ) -> dict:
     print(f"\n[Stage 0 QC] Loading {trait_name} ({build}) from {input_path}")
     sep = detect_delimiter(input_path)
-    header_df = pd.read_csv(input_path, sep=sep, nrows=5, low_memory=False)
+    comp = "gzip" if is_gzip_file(input_path) else None
+    header_df = pd.read_csv(input_path, sep=sep, compression=comp, nrows=5, low_memory=False)
     colmap = resolve_columns(list(header_df.columns))
 
     required = ["CHR", "BP", "A1", "A2", "P"]
@@ -270,6 +276,7 @@ def harmonize_gwas(
         reader = pd.read_csv(
             input_path,
             sep=sep,
+            compression=comp,
             usecols=usecols,
             chunksize=chunksize,
             low_memory=False,
