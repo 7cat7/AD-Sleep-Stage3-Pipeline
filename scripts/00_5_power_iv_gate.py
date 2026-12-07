@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """
-Stage 0.5 (v3.1): Go/No-Go Statistical Power & Instrument Strength Gate
-Evaluates every harmonized GWAS in clean_gwas/ (full & noAPOE) before Stages 1-5:
-  1. Genome-wide inflation (lambda_GC, mean chi2) and SNP counts at P<5e-8 & P<5e-6.
-  2. Strict LD clumping via PLINK 1.9 (r2 < 0.001, 10 Mb) -> independent IV count,
-     mean F-statistic, and min F-statistic (F = Z^2).
-  3. Optional univariate LDSC heritability (h2_obs, h2_se, h2_z, intercept).
-  4. Automated v3.1 routing decision:
+Stage 0.5 (v3.1 — Audited): Go/No-Go Statistical Power & Instrument Strength Gate
+Fixes & statistical safeguards:
+  1. Checks rsID coverage (rsid_frac) before PLINK 1.9 clumping; flags files lacking rsIDs
+     instead of silently outputting n_iv_5e8 = 0.
+  2. Uses exact variance-explained R^2 = Z^2 / (Z^2 + N) and exact F = R^2*(N-2)/(1-R^2)
+     per clumped IV (avoids Z^2 overestimation at extreme loci like APOE), plus total sum_R2.
+  3. Optionally merges Stage 0.5B GenomicSEM::ldsc outputs (h2_obs/h2_liab, h2_se, h2_z,
+     ldsc_intercept) to compute the final Go/No-Go route:
        - PASS_MVMR        (n_iv_5e8 >= 10 & mean_F >= 10 & h2_z >= 4)
-       - ROUTE_LHC_CAUSE  (n_iv_5e8 < 10  & h2_z >= 4 -> polygenic overlap-tolerant MR)
-       - ROUTE_LOCUS_ONLY (h2_z < 4 or n_iv_5e8 < 3  -> targeted locus/outcome check)
+       - ROUTE_LHC_CAUSE  (n_iv_5e8 < 10  & h2_z >= 4)
+       - ROUTE_LOCUS_ONLY (h2_z < 4 or n_iv_5e8 < 3)
+       - NEEDS_RSID_MAP   (rsid_frac < 0.50 -> must map CHR:BP to rsID before PLINK/LDSC)
 """
 
 from __future__ import annotations
 
 import argparse
-import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -29,8 +30,10 @@ def compute_basic_stats(tsv_path: Path) -> dict:
     z = df["Z"].to_numpy(dtype=np.float64)
     p = df["P"].to_numpy(dtype=np.float64)
     chi2_vals = z * z
+    rsid_frac = float(df["SNP"].astype(str).str.startswith("rs").mean())
     return {
         "n_snps": int(len(df)),
+        "rsid_frac": round(rsid_frac, 4),
         "median_n": int(np.nanmedian(df["N"].to_numpy(dtype=np.float64))),
         "lambda_gc": round(float(np.nanmedian(chi2_vals) / chi2.ppf(0.5, df=1)), 4),
         "mean_chi2": round(float(np.nanmean(chi2_vals)), 4),
@@ -47,12 +50,12 @@ def run_plink_clump(
     p_thresh: float = 5e-8,
     r2: float = 0.001,
     kb: int = 10000,
-) -> tuple[int, float, float]:
-    """Return (n_iv, mean_F, min_F) from PLINK 1.9 clumping."""
-    df = pd.read_csv(tsv_path, sep="\t", usecols=["SNP", "Z", "P"], low_memory=False)
-    sub = df.loc[df["P"] < p_thresh].copy()
+) -> tuple[int, float, float, float]:
+    """Return (n_iv, mean_F, min_F, sum_R2) using exact R^2 = Z^2/(Z^2+N) and F = R^2*(N-2)/(1-R^2)."""
+    df = pd.read_csv(tsv_path, sep="\t", usecols=["SNP", "Z", "P", "N"], low_memory=False)
+    sub = df.loc[(df["P"] < p_thresh) & df["SNP"].astype(str).str.startswith("rs")].copy()
     if sub.empty:
-        return 0, np.nan, np.nan
+        return 0, np.nan, np.nan, np.nan
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
@@ -74,81 +77,40 @@ def run_plink_clump(
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         clumped_file = Path(f"{out_prefix}.clumped")
         if not clumped_file.exists():
-            return 0, np.nan, np.nan
+            return 0, np.nan, np.nan, np.nan
 
         clumped = pd.read_csv(clumped_file, sep=r"\s+")
         iv_snps = set(clumped["SNP"].astype(str))
         iv_df = sub.loc[sub["SNP"].astype(str).isin(iv_snps)]
         if iv_df.empty:
-            return 0, np.nan, np.nan
-        f_vals = (iv_df["Z"].to_numpy(dtype=np.float64)) ** 2
-        return int(len(iv_df)), round(float(np.mean(f_vals)), 2), round(float(np.min(f_vals)), 2)
+            return 0, np.nan, np.nan, np.nan
 
-
-def run_ldsc_h2(
-    tsv_path: Path,
-    ldsc_dir: Path,
-    ref_ld_chr: Path,
-    hm3_snplist: Path,
-    python_bin: str = "python",
-) -> dict:
-    """Run munge_sumstats.py + ldsc.py --h2 and parse h2_obs, h2_se, h2_z, intercept."""
-    res = {"h2_obs": np.nan, "h2_se": np.nan, "h2_z": np.nan, "ldsc_intercept": np.nan}
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp = Path(tmpdir)
-        munged_prefix = tmp / "munged"
-        h2_prefix = tmp / "h2_out"
-
-        munge_cmd = [
-            python_bin, str(ldsc_dir / "munge_sumstats.py"),
-            "--sumstats", str(tsv_path),
-            "--snp", "SNP", "--a1", "A1", "--a2", "A2",
-            "--signed-sumstats", "Z,0", "--p", "P", "--N-col", "N",
-            "--merge-alleles", str(hm3_snplist),
-            "--out", str(munged_prefix),
-        ]
-        subprocess.run(munge_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        munged_file = Path(f"{munged_prefix}.sumstats.gz")
-        if not munged_file.exists():
-            return res
-
-        ldsc_cmd = [
-            python_bin, str(ldsc_dir / "ldsc.py"),
-            "--h2", str(munged_file),
-            "--ref-ld-chr", str(ref_ld_chr),
-            "--w-ld-chr", str(ref_ld_chr),
-            "--out", str(h2_prefix),
-        ]
-        subprocess.run(ldsc_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        log_file = Path(f"{h2_prefix}.log")
-        if not log_file.exists():
-            return res
-
-        text = log_file.read_text(encoding="utf-8", errors="replace")
-        m_h2 = re.search(r"Total Observed scale h2:\s*([-\d\.eE]+)\s*\(([\d\.eE]+)\)", text)
-        m_int = re.search(r"Intercept:\s*([-\d\.eE]+)\s*\(([\d\.eE]+)\)", text)
-        if m_h2:
-            h2_val, h2_se = float(m_h2.group(1)), float(m_h2.group(2))
-            res["h2_obs"] = round(h2_val, 4)
-            res["h2_se"] = round(h2_se, 4)
-            res["h2_z"] = round(h2_val / h2_se, 2) if h2_se > 0 else np.nan
-        if m_int:
-            res["ldsc_intercept"] = round(float(m_int.group(1)), 4)
-    return res
+        z2 = (iv_df["Z"].to_numpy(dtype=np.float64)) ** 2
+        n_arr = iv_df["N"].to_numpy(dtype=np.float64)
+        r2_arr = z2 / (z2 + n_arr)
+        f_arr = (r2_arr * (n_arr - 2.0)) / np.maximum(1.0 - r2_arr, 1e-12)
+        return (
+            int(len(iv_df)),
+            round(float(np.mean(f_arr)), 2),
+            round(float(np.min(f_arr)), 2),
+            round(float(np.sum(r2_arr)), 5),
+        )
 
 
 def assign_route(row: dict) -> str:
+    if row.get("rsid_frac", 1.0) < 0.50:
+        return "NEEDS_RSID_MAP"
+
     n_iv = row.get("n_iv_5e8", np.nan)
     mean_f = row.get("mean_F_5e8", np.nan)
     h2_z = row.get("h2_z", np.nan)
 
-    # If LDSC was not run, route by IV strength alone
     if pd.isna(h2_z):
         if pd.notna(n_iv) and n_iv >= 10 and pd.notna(mean_f) and mean_f >= 10:
             return "PASS_MVMR (LDSC_PENDING)"
         if pd.notna(n_iv) and n_iv >= 3:
-            return "ROUTE_LHC_CAUSE (LOW_IV)"
-        return "ROUTE_LOCUS_ONLY"
+            return "ROUTE_LHC_CAUSE (LDSC_PENDING)"
+        return "ROUTE_LOCUS_ONLY (LDSC_PENDING)"
 
     if h2_z < 4.0:
         return "ROUTE_LOCUS_ONLY (LOW_H2_Z)"
@@ -158,20 +120,29 @@ def assign_route(row: dict) -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stage 0.5 Go/No-Go Power & IV Strength Gate (v3.1).")
-    parser.add_argument("--clean-dir", type=Path, required=True, help="Directory with *_clean_*.tsv.gz")
-    parser.add_argument("--outdir", type=Path, required=True, help="Output directory for Go/No-Go summary")
-    parser.add_argument("--plink", type=str, default=None, help="Path to plink 1.9 binary")
-    parser.add_argument("--bfile", type=Path, default=None, help="1000G EUR PLINK prefix for LD clumping")
-    parser.add_argument("--ldsc-dir", type=Path, default=None, help="Cloned ldsc repo directory")
-    parser.add_argument("--ref-ld-chr", type=Path, default=None, help="Prefix to eur_w_ld_chr/ (trailing slash)")
-    parser.add_argument("--hm3-snplist", type=Path, default=None, help="Path to w_hm3.snplist")
-    parser.add_argument("--ldsc-python", type=str, default="python", help="Python executable for ldsc")
+    parser = argparse.ArgumentParser(description="Stage 0.5 Go/No-Go Power & IV Strength Gate (v3.1 audited).")
+    parser.add_argument("--clean-dir", type=Path, required=True)
+    parser.add_argument("--outdir", type=Path, required=True)
+    parser.add_argument("--plink", type=str, default=None)
+    parser.add_argument("--bfile", type=Path, default=None)
+    parser.add_argument("--ldsc-csv", type=Path, default=None, help="Optional Stage 0.5B LDSC CSV to merge")
     args = parser.parse_args()
 
     files = sorted(args.clean_dir.glob("*_clean_*.tsv.gz"))
     if not files:
         raise FileNotFoundError(f"No *_clean_*.tsv.gz files found in {args.clean_dir}")
+
+    ldsc_map: dict[tuple[str, str], dict] = {}
+    if args.ldsc_csv and args.ldsc_csv.exists():
+        ldsc_df = pd.read_csv(args.ldsc_csv)
+        for _, r in ldsc_df.iterrows():
+            ldsc_map[(str(r["trait"]), str(r["track"]))] = {
+                "h2_scale": r.get("h2_scale", "observed"),
+                "h2_est": r.get("h2_est", np.nan),
+                "h2_se": r.get("h2_se", np.nan),
+                "h2_z": r.get("h2_z", np.nan),
+                "ldsc_intercept": r.get("ldsc_intercept", np.nan),
+            }
 
     rows: list[dict] = []
     for fpath in files:
@@ -187,21 +158,29 @@ def main() -> None:
         rec = {"trait": trait, "track": track}
         rec.update(compute_basic_stats(fpath))
 
-        if args.plink and args.bfile:
-            n_iv, mean_f, min_f = run_plink_clump(fpath, args.plink, args.bfile, p_thresh=5e-8)
+        if args.plink and args.bfile and rec["rsid_frac"] >= 0.50:
+            n_iv, mean_f, min_f, sum_r2 = run_plink_clump(fpath, args.plink, args.bfile, p_thresh=5e-8)
             rec["n_iv_5e8"] = n_iv
             rec["mean_F_5e8"] = mean_f
             rec["min_F_5e8"] = min_f
+            rec["sum_R2_5e8"] = sum_r2
             if n_iv < 5:
-                n_iv_5e6, mean_f_5e6, _ = run_plink_clump(fpath, args.plink, args.bfile, p_thresh=5e-6)
+                n_iv_5e6, mean_f_5e6, _, _ = run_plink_clump(fpath, args.plink, args.bfile, p_thresh=5e-6)
                 rec["n_iv_5e6_diag"] = n_iv_5e6
                 rec["mean_F_5e6_diag"] = mean_f_5e6
             else:
                 rec["n_iv_5e6_diag"] = np.nan
                 rec["mean_F_5e6_diag"] = np.nan
+        else:
+            rec["n_iv_5e8"] = np.nan
+            rec["mean_F_5e8"] = np.nan
+            rec["min_F_5e8"] = np.nan
+            rec["sum_R2_5e8"] = np.nan
+            rec["n_iv_5e6_diag"] = np.nan
+            rec["mean_F_5e6_diag"] = np.nan
 
-        if args.ldsc_dir and args.ref_ld_chr and args.hm3_snplist:
-            rec.update(run_ldsc_h2(fpath, args.ldsc_dir, args.ref_ld_chr, args.hm3_snplist, args.ldsc_python))
+        if (trait, track) in ldsc_map:
+            rec.update(ldsc_map[(trait, track)])
 
         rec["Go_NoGo_Route"] = assign_route(rec)
         rows.append(rec)
@@ -213,14 +192,15 @@ def main() -> None:
 
     res_df.to_csv(csv_path, index=False)
     md_lines = [
-        "# Stage 0.5 Go/No-Go Power & Instrument Strength Report (v3.1)",
+        "# Stage 0.5 Go/No-Go Power & Instrument Strength Report (v3.1 Audited)",
         "",
         res_df.to_markdown(index=False),
         "",
         "## Routing Rules",
-        "- `PASS_MVMR`: `n_iv_5e8 >= 10`, `mean_F >= 10`, and `h2_z >= 4` -> eligible for Block-wise MVMR & Two-Sample MR.",
-        "- `ROUTE_LHC_CAUSE`: `n_iv_5e8 < 10` with `h2_z >= 4` -> route to whole-genome overlap-tolerant `LHC-MR` & `CAUSE` (do not force into high-dimensional MVMR).",
+        "- `PASS_MVMR`: `n_iv_5e8 >= 10`, exact `mean_F >= 10`, and `h2_z >= 4` -> eligible for Block-wise MVMR & Two-Sample MR.",
+        "- `ROUTE_LHC_CAUSE`: `n_iv_5e8 < 10` with `h2_z >= 4` -> route to whole-genome overlap-tolerant `LHC-MR` & `CAUSE`.",
         "- `ROUTE_LOCUS_ONLY`: `h2_z < 4` or `n_iv_5e8 < 3` -> route to targeted outcome/locus replication only.",
+        "- `NEEDS_RSID_MAP`: `rsid_frac < 0.50` -> map CHR:BP to dbSNP rsID before running PLINK clumping or LDSC.",
     ]
     md_path.write_text("\n".join(md_lines), encoding="utf-8")
     print(f"\n[Stage 0.5] Saved summary to:\n  - {csv_path}\n  - {md_path}")
