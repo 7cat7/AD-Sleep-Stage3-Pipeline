@@ -7,6 +7,11 @@ on:
         description: "Run all traits ('ALL') or a single trait name from config/gwas_manifest.json"
         required: true
         default: "ALL"
+      force_rerun:
+        description: "Force re-download, re-QC (v3.2), and overwrite existing files in Google Drive"
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   prepare-matrix:
@@ -31,21 +36,23 @@ jobs:
   fetch-and-qc:
     needs: prepare-matrix
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 10
+      max-parallel: 5
       matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install aria2, rclone & Python deps
+        timeout-minutes: 10
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq aria2 rclone
           pip install -q pandas numpy scipy
 
       - name: Configure rclone Google Drive remote
+        timeout-minutes: 2
         env:
           RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
         run: |
@@ -55,16 +62,30 @@ jobs:
 
       - name: Check if already harmonized in Google Drive
         id: check-drive
+        timeout-minutes: 5
         run: |
-          if rclone lsf "gdrive:AD_Sleep_Stage3/data/clean_gwas/${{ matrix.trait }}_clean_full.tsv.gz" | grep -q "_clean_full.tsv.gz"; then
+          if [ "${{ inputs.force_rerun }}" = "true" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "[FORCE] Re-running ${{ matrix.trait }} regardless of existing Drive files."
+            exit 0
+          fi
+          EXISTING=$(rclone lsf "gdrive:AD_Sleep_Stage3/data/clean_gwas/" \
+            --include "${{ matrix.trait }}_clean_full.tsv.gz" \
+            --include "${{ matrix.trait }}_clean_noAPOE.tsv.gz" \
+            --include "${{ matrix.trait }}_qc_summary.json" \
+            --timeout 1m --contimeout 30s --retries 3 || true)
+          if echo "$EXISTING" | grep -q "_clean_full.tsv.gz" && \
+             echo "$EXISTING" | grep -q "_clean_noAPOE.tsv.gz" && \
+             echo "$EXISTING" | grep -q "_qc_summary.json"; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "[SKIP] ${{ matrix.trait }} already exists in Google Drive."
+            echo "[SKIP] ${{ matrix.trait }} (all 3 outputs) already exists in Google Drive."
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Download & Run Stage 0 QC
         if: steps.check-drive.outputs.skip != 'true'
+        timeout-minutes: 45
         run: |
           python scripts/fetch_gwas_item.py \
             --trait "${{ matrix.trait }}" \
@@ -77,7 +98,21 @@ jobs:
 
       - name: Push harmonized files to Google Drive
         if: steps.check-drive.outputs.skip != 'true'
+        timeout-minutes: 25
         run: |
           rclone copy work/clean/ "gdrive:AD_Sleep_Stage3/data/clean_gwas/" \
-            --transfers 4 --retries 5 --stats 15s
+            --transfers 2 \
+            --checkers 4 \
+            --drive-chunk-size 64M \
+            --drive-pacer-min-sleep 200ms \
+            --drive-pacer-burst 100 \
+            --tpslimit 2 \
+            --tpslimit-burst 4 \
+            --timeout 2m \
+            --contimeout 30s \
+            --low-level-retries 10 \
+            --retries 5 \
+            --retries-sleep 10s \
+            --stats 30s \
+            --stats-one-line
           echo "Uploaded ${{ matrix.trait }} to gdrive:AD_Sleep_Stage3/data/clean_gwas/"
