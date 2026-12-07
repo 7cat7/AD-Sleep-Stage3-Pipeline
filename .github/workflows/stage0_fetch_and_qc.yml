@@ -1,0 +1,83 @@
+name: Stage 0 — Parallel GWAS Cloud Fetch, QC & Sync to Google Drive
+
+on:
+  workflow_dispatch:
+    inputs:
+      trait_filter:
+        description: "Run all traits ('ALL') or a single trait name from config/gwas_manifest.json"
+        required: true
+        default: "ALL"
+
+jobs:
+  prepare-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: set-matrix
+        shell: python
+        run: |
+          import json, os
+          items = json.loads(open("config/gwas_manifest.json").read())
+          filt = "${{ github.event.inputs.trait_filter }}".strip()
+          if filt and filt.upper() != "ALL":
+              items = [x for x in items if x["trait"] == filt]
+          if not items:
+              raise SystemExit(f"No traits matched filter: {filt}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"matrix={json.dumps({'include': items})}\n")
+
+  fetch-and-qc:
+    needs: prepare-matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install aria2, rclone & Python deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2 rclone
+          pip install -q pandas numpy scipy
+
+      - name: Configure rclone Google Drive remote
+        env:
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+        run: |
+          mkdir -p ~/.config/rclone
+          echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+
+      - name: Check if already harmonized in Google Drive
+        id: check-drive
+        run: |
+          if rclone lsf "gdrive:AD_Sleep_Stage3/data/clean_gwas/${{ matrix.trait }}_clean_full.tsv.gz" | grep -q "_clean_full.tsv.gz"; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "[SKIP] ${{ matrix.trait }} already exists in Google Drive."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download & Run Stage 0 QC
+        if: steps.check-drive.outputs.skip != 'true'
+        run: |
+          python scripts/fetch_gwas_item.py \
+            --trait "${{ matrix.trait }}" \
+            --gcst "${{ matrix.gcst }}" \
+            --url "${{ matrix.url }}" \
+            --build "${{ matrix.build }}" \
+            --default-n "${{ matrix.default_n }}" \
+            --raw-dir work/raw \
+            --clean-dir work/clean
+
+      - name: Push harmonized files to Google Drive
+        if: steps.check-drive.outputs.skip != 'true'
+        run: |
+          rclone copy work/clean/ "gdrive:AD_Sleep_Stage3/data/clean_gwas/" \
+            --transfers 4 --retries 5 --stats 15s
+          echo "Uploaded ${{ matrix.trait }} to gdrive:AD_Sleep_Stage3/data/clean_gwas/"
