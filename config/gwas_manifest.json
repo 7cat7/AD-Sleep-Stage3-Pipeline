@@ -89,5 +89,61 @@
     "url": "",
     "build": "GRCh37",
     "default_n": 1012240
+  },
+  {
+    "trait": "DTI_ALPS_Mean_Huang2025",
+    "gcst": "",
+    "url": "https://ndownloader.figshare.com/files/45394084",
+    "build": "GRCh37",
+    "default_n": 30353
+  },
+  {
+    "trait": "MDD_PGC2025_noUKB",
+    "gcst": "",
+    "url": "https://ndownloader.figshare.com/files/52419710",
+    "build": "GRCh37",
+    "default_n": 500000
+  },
+  {
+    "trait": "MDD_PGC2025_EUR",
+    "gcst": "",
+    "url": "https://ndownloader.figshare.com/files/52419704",
+    "build": "GRCh37",
+    "default_n": 685808
+  },
+  {
+    "trait": "CPV_LH_BIG40",
+    "gcst": "",
+    "url": "https://open.win.ox.ac.uk/ukbiobank/big40/release2/stats33k/0204.txt.gz",
+    "build": "GRCh37",
+    "default_n": 33224
+  },
+  {
+    "trait": "CPV_RH_BIG40",
+    "gcst": "",
+    "url": "https://open.win.ox.ac.uk/ukbiobank/big40/release2/stats33k/0221.txt.gz",
+    "build": "GRCh37",
+    "default_n": 33224
+  },
+  {
+    "trait": "LVV_LH_BIG40",
+    "gcst": "",
+    "url": "https://open.win.ox.ac.uk/ukbiobank/big40/release2/stats33k/0191.txt.gz",
+    "build": "GRCh37",
+    "default_n": 33224
+  },
+  {
+    "trait": "TBV_BrainSegNotVent_BIG40",
+    "gcst": "",
+    "url": "https://open.win.ox.ac.uk/ukbiobank/big40/release2/stats33k/0166.txt.gz",
+    "build": "GRCh37",
+    "default_n": 33224
+  },
+  {
+    "trait": "WMH_BIG40",
+    "gcst": "",
+    "url": "https://open.win.ox.ac.uk/ukbiobank/big40/release2/stats33k/1437.txt.gz",
+    "build": "GRCh37",
+    "default_n": 32114
   }
 ]
