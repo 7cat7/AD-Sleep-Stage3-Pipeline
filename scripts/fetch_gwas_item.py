@@ -97,17 +97,24 @@ def main() -> None:
 
     print(f"[FETCH] Trait={args.trait} | Build={build} | URL={download_url}")
     args.raw_dir.mkdir(parents=True, exist_ok=True)
-    ext = ".raw.gz" if download_url.lower().endswith(".gz") else ".raw.txt"
+    ext = ".raw.gz" if (download_url.lower().endswith(".gz") or "figshare.com" in download_url.lower()) else ".raw.txt"
     raw_name = f"{args.trait}{ext}"
     raw_path = args.raw_dir / raw_name
 
-    aria_cmd = [
-        "aria2c", "-x", "16", "-s", "16", "-k", "1M", "-c",
-        "--max-tries=25", "--retry-wait=10", "--connect-timeout=30", "--timeout=90",
-        "--summary-interval=30", "--console-log-level=warn",
-        "-d", str(args.raw_dir), "-o", raw_name, download_url,
-    ]
-    subprocess.run(aria_cmd, check=True)
+    # Academic servers like Oxford BIG40 reject 16-connection aria2c bursts (HTTP 429/503, exit 22)
+    if "open.win.ox.ac.uk" in download_url.lower() or "open.oxcin.ox.ac.uk" in download_url.lower():
+        dl_cmd = [
+            "curl", "-fSL", "--retry", "15", "--retry-delay", "10", "--retry-all-errors",
+            "-C", "-", "-o", str(raw_path), download_url,
+        ]
+    else:
+        dl_cmd = [
+            "aria2c", "-x", "16", "-s", "16", "-k", "1M", "-c",
+            "--max-tries=25", "--retry-wait=10", "--connect-timeout=30", "--timeout=90",
+            "--summary-interval=30", "--console-log-level=warn",
+            "-d", str(args.raw_dir), "-o", raw_name, download_url,
+        ]
+    subprocess.run(dl_cmd, check=True)
     if not raw_path.exists() or raw_path.stat().st_size < 1_000_000:
         raise RuntimeError(f"Downloaded file too small or missing: {raw_path}")
 
