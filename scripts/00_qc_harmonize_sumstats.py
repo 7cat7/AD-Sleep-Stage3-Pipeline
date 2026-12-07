@@ -53,15 +53,19 @@ COL_ALIASES = {
         "alt", "ALT", "EA", "Allele1", "allele1", "tested_allele",
     ],
     "A2": [
-        "hm_other_allele", "A2", "OTHER_ALLELE", "other_allele",
-        "ref", "REF", "NEA", "Allele2", "allele2", "non_effect_allele",
+        "hm_other_allele", "A2", "OTHER_ALLELE", "other_allele", "ALLELE0", "allele0",
+        "Non_Effect_allele", "non_effect_allele", "ref", "REF", "NEA", "Allele2", "allele2",
     ],
-    "BETA": ["hm_beta", "BETA", "beta", "EFFECT", "Effect", "b", "logOR"],
+    "BETA": ["hm_beta", "BETA", "beta", "EFFECT", "Effect", "b", "logOR", "LOGOR"],
     "OR": ["hm_odds_ratio", "OR", "odds_ratio", "OddsRatio"],
-    "SE": ["SE", "se", "standard_error", "sebeta", "StdErr", "STDERR", "se_gc"],
-    "P": ["P", "p_value", "PVAL", "pval", "P_VALUE", "P-value", "p", "neg_log_10_p_value"],
+    "SE": ["SE", "se", "standard_error", "sebeta", "LOGOR_SE", "logor_se", "StdErr", "STDERR", "se_gc"],
+    "Z": ["Z", "Zscore", "zscore", "z_score", "Z_STAT", "z"],
+    "P": [
+        "P", "p_value", "Pvalue", "PVAL", "pval", "P_VALUE", "P-value",
+        "P_BOLT_LMM", "P_BOLT_LMM_INF", "P_LINREG", "p", "neg_log_10_p_value",
+    ],
     "EAF": [
-        "hm_effect_allele_frequency", "EAF", "effect_allele_frequency",
+        "hm_effect_allele_frequency", "EAF", "effect_allele_frequency", "A1FREQ", "a1freq",
         "af_alt", "FRQ", "AF", "AF1", "Freq1", "MAF", "eaf", "freq",
     ],
     "N": ["N", "n", "sample_size", "N_TOTAL", "Neff", "N_eff", "OBS_CT", "n_complete_samples"],
@@ -112,7 +116,6 @@ def clean_chunk(
     out["BP"] = pd.to_numeric(df[colmap["BP"]], errors="coerce")
     out["A1"] = df[colmap["A1"]].astype(str).str.strip().str.upper()
     out["A2"] = df[colmap["A2"]].astype(str).str.strip().str.upper()
-    out["SE"] = pd.to_numeric(df[colmap["SE"]], errors="coerce")
 
     p_col = colmap["P"]
     if p_col.lower() == "neg_log_10_p_value":
@@ -121,11 +124,30 @@ def clean_chunk(
     else:
         out["P"] = pd.to_numeric(df[p_col], errors="coerce")
 
-    if "BETA" in colmap:
-        out["BETA"] = pd.to_numeric(df[colmap["BETA"]], errors="coerce")
+    out["EAF"] = pd.to_numeric(df[colmap["EAF"]], errors="coerce") if "EAF" in colmap else np.nan
+    out["N"] = pd.to_numeric(df[colmap["N"]], errors="coerce") if "N" in colmap else float(default_n)
+    out["INFO"] = pd.to_numeric(df[colmap["INFO"]], errors="coerce") if "INFO" in colmap else 1.0
+
+    # Derive BETA/SE/Z cleanly (supports Z-only sumstats via Zhu et al. 2016 standardized formula)
+    if "SE" in colmap and ("BETA" in colmap or "OR" in colmap):
+        out["SE"] = pd.to_numeric(df[colmap["SE"]], errors="coerce")
+        if "BETA" in colmap:
+            out["BETA"] = pd.to_numeric(df[colmap["BETA"]], errors="coerce")
+        else:
+            or_vals = pd.to_numeric(df[colmap["OR"]], errors="coerce")
+            out["BETA"] = np.where(or_vals > 0, np.log(or_vals), np.nan)
+        out["Z"] = out["BETA"] / out["SE"]
+    elif "Z" in colmap:
+        z_vals = pd.to_numeric(df[colmap["Z"]], errors="coerce")
+        out["Z"] = z_vals
+        eaf_v = out["EAF"].to_numpy(dtype=np.float64)
+        n_v = out["N"].to_numpy(dtype=np.float64)
+        z_v = z_vals.to_numpy(dtype=np.float64)
+        denom = 2.0 * eaf_v * (1.0 - eaf_v) * (n_v + z_v * z_v)
+        out["SE"] = np.where(denom > 0, 1.0 / np.sqrt(denom), np.nan)
+        out["BETA"] = z_v * out["SE"]
     else:
-        or_vals = pd.to_numeric(df[colmap["OR"]], errors="coerce")
-        out["BETA"] = np.where(or_vals > 0, np.log(or_vals), np.nan)
+        raise ValueError("GWAS file must contain (BETA/OR + SE) or (Z + EAF + N).")
 
     if "SNP" in colmap:
         # Handle FinnGen multi-rsid strings like "rs123,rs456" -> keep first
@@ -143,10 +165,6 @@ def clean_chunk(
             + ":" + out["BP"].fillna(-1).astype(int).astype(str)
             + ":" + out["A1"] + ":" + out["A2"]
         )
-
-    out["EAF"] = pd.to_numeric(df[colmap["EAF"]], errors="coerce") if "EAF" in colmap else np.nan
-    out["N"] = pd.to_numeric(df[colmap["N"]], errors="coerce") if "N" in colmap else float(default_n)
-    out["INFO"] = pd.to_numeric(df[colmap["INFO"]], errors="coerce") if "INFO" in colmap else 1.0
 
     # Core validity filters
     valid = (
@@ -213,12 +231,14 @@ def harmonize_gwas(
     header_df = pd.read_csv(input_path, sep=sep, nrows=5, low_memory=False)
     colmap = resolve_columns(list(header_df.columns))
 
-    required = ["CHR", "BP", "A1", "A2", "SE", "P"]
+    required = ["CHR", "BP", "A1", "A2", "P"]
     missing = [c for c in required if c not in colmap]
     if missing:
         raise ValueError(f"Missing required columns {missing}. Found: {list(header_df.columns)}")
-    if "BETA" not in colmap and "OR" not in colmap:
-        raise ValueError("GWAS file must contain either BETA or OR column.")
+    has_beta_se = ("SE" in colmap) and ("BETA" in colmap or "OR" in colmap)
+    has_z_only = ("Z" in colmap) and ("EAF" in colmap)
+    if not (has_beta_se or has_z_only):
+        raise ValueError(f"GWAS file must contain (BETA/OR + SE) or (Z + EAF). Found: {list(header_df.columns)}")
     if "N" not in colmap and default_n is None:
         raise ValueError("No N column found; supply --default-n.")
 
