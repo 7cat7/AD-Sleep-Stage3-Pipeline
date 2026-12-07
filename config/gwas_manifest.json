@@ -1,0 +1,93 @@
+[
+  {
+    "trait": "AD_FinnGen_R12",
+    "gcst": "",
+    "url": "https://storage.googleapis.com/finngen-public-data-r12/summary_stats/release/finngen_R12_G6_ALZHEIMER.gz",
+    "build": "GRCh38",
+    "default_n": 453733
+  },
+  {
+    "trait": "AD_IGAP_Kunkle2019",
+    "gcst": "GCST007511",
+    "url": "",
+    "build": "GRCh37",
+    "default_n": 63926
+  },
+  {
+    "trait": "AD_Bellenguez2022",
+    "gcst": "GCST90027158",
+    "url": "",
+    "build": "GRCh38",
+    "default_n": 487511
+  },
+  {
+    "trait": "CSF_Abeta42_Jansen2022",
+    "gcst": "GCST90134626",
+    "url": "",
+    "build": "GRCh37",
+    "default_n": 13116
+  },
+  {
+    "trait": "CSF_ptau_Jansen2022",
+    "gcst": "GCST90134627",
+    "url": "",
+    "build": "GRCh37",
+    "default_n": 13116
+  },
+  {
+    "trait": "PVS_WM_Duperron2023",
+    "gcst": "GCST90244151",
+    "url": "",
+    "build": "GRCh37",
+    "default_n": 40095
+  },
+  {
+    "trait": "PVS_BG_Duperron2023",
+    "gcst": "GCST90244153",
+    "url": "",
+    "build": "GRCh37",
+    "default_n": 38903
+  },
+  {
+    "trait": "PVS_HIP_Duperron2023",
+    "gcst": "GCST90244155",
+    "url": "",
+    "build": "GRCh37",
+    "default_n": 40095
+  },
+  {
+    "trait": "Daytime_Nap_Dashti2021",
+    "gcst": "GCST011494",
+    "url": "",
+    "build": "GRCh37",
+    "default_n": 452633
+  },
+  {
+    "trait": "Chronotype_Jones2019",
+    "gcst": "GCST007565",
+    "url": "",
+    "build": "GRCh37",
+    "default_n": 449734
+  },
+  {
+    "trait": "SBP_Keaton2024",
+    "gcst": "GCST90310294",
+    "url": "",
+    "build": "GRCh37",
+    "default_n": 1028980
+  },
+  {
+    "trait": "BMI_Yengo2018",
+    "gcst": "GCST006900",
+    "url": "",
+    "build": "GRCh37",
+    "default_n": 681275
+  },
+  {
+    "trait": "Lifespan_Timmers2019",
+    "gcst": "GCST009890",
+    "url": "",
+    "build": "GRCh37",
+    "default_n": 1012240
+  }
+]
