@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
 """
-Stage 0 (v3.1): Streaming Full-Genome GWAS Summary Statistics QC & Harmonization
-Optimized for Google Colab Free (12.7 GB RAM) via chunked C-engine parsing.
-
-Key safeguards (v3.1):
-  1. Uses full genome-wide summary statistics (5M-12M SNPs; never top-hit tables).
-  2. Preserves true effect/other alleles (A1/A2); never fabricates complementary bases.
-  3. Supports GWAS Catalog harmonised (hm_*), standard GWAS Catalog, FinnGen, SDKP,
-     UKB/BIG40, PGC, GIANT, CHARGE, and GLGC schemas.
-  4. Computes Z = BETA/SE or log(OR)/SE directly; never truncates |Z| > 10.
-  5. Filters MAF < 0.01, INFO < 0.80, non-ACGT/multiallelic, and palindromic SNPs
-     (A/T, C/G) with 0.42 <= EAF <= 0.58.
-  6. Exports dual tracks:
-       - <trait>_clean_full.tsv.gz    (MHC chr6:25-34 Mb masked)
-       - <trait>_clean_noAPOE.tsv.gz  (MHC + APOE chr19:44-46 Mb masked)
-     plus <trait>_qc_summary.json for Stage 0.5 Go/No-Go auditing.
+Stage 0 (v3.2 — Statistically Audited): Streaming Full-Genome GWAS QC & Harmonization
+Implements all P0/P1 audit fixes:
+  1. Preserves P == 0 numerical underflow SNPs (e.g., extreme APOE signals with |Z| > 37)
+     instead of dropping them; flags underflow count in qc_summary.json.
+  2. Never treats unsigned MAF as directional EAF.
+  3. Leaves missing INFO as NaN (never fabricates INFO = 1.0); filters INFO >= info_min
+     only when INFO is actually present.
+  4. Deduplicates both full and noAPOE tracks cleanly across chunks.
+  5. Records Wald P vs. reported P concordance (compatible with SPA / mixed-model GWAS).
+  6. Fixes Oxford BIG40 allele orientation (a2 = effect allele, a1 = reference allele).
+  7. Explicitly flags genome_build and needs_grch37_liftover_for_lava in qc_summary.json.
 """
 
 from __future__ import annotations
@@ -25,12 +21,11 @@ import json
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from scipy.stats import chi2
+from scipy.stats import chi2, norm
 
 VALID_BASES = {"A", "C", "G", "T"}
 PALINDROMIC_PAIRS = {("A", "T"), ("T", "A"), ("C", "G"), ("G", "C")}
 
-# Exclusion windows (Mb) for GRCh37 and GRCh38 (44-46 Mb covers APOE +/- ~1 Mb in both)
 MHC_WINDOWS = {
     "GRCh37": (6, 25_000_000, 34_000_000),
     "GRCh38": (6, 25_000_000, 34_000_000),
@@ -40,7 +35,7 @@ APOE_WINDOWS = {
     "GRCh38": (19, 44_000_000, 46_000_000),
 }
 
-# Ordered by priority: GWAS Catalog harmonised (hm_*) first, then standard schemas
+# Note: unsigned 'MAF' is intentionally excluded from directional EAF aliases
 COL_ALIASES = {
     "SNP": [
         "hm_rsid", "SNP", "rsid", "RSID", "rs_id", "rsids",
@@ -66,7 +61,7 @@ COL_ALIASES = {
     ],
     "EAF": [
         "hm_effect_allele_frequency", "EAF", "effect_allele_frequency", "A1FREQ", "a1freq",
-        "af_alt", "FRQ", "AF", "AF1", "Freq1", "MAF", "eaf", "freq",
+        "af_alt", "FRQ", "AF", "AF1", "Freq1", "eaf", "freq",
     ],
     "N": ["N", "n", "sample_size", "N_TOTAL", "Neff", "N_eff", "OBS_CT", "n_complete_samples"],
     "INFO": ["INFO", "info", "IMPINFO", "Rsq", "RSQ", "imp_info"],
@@ -112,14 +107,15 @@ def clean_chunk(
     pal_band: tuple[float, float],
     mhc_win: tuple[int, int, int],
     apoe_win: tuple[int, int, int],
-) -> tuple[pd.DataFrame, pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     out = pd.DataFrame(index=df.index)
     out["CHR"] = pd.to_numeric(
         df[colmap["CHR"]].astype(str).str.replace("^chr", "", case=False, regex=True),
         errors="coerce",
     )
     out["BP"] = pd.to_numeric(df[colmap["BP"]], errors="coerce")
-    # Oxford BIG40 uses a2 as the effect allele and a1 as the reference/other allele
+
+    # Oxford BIG40 convention: a2 = effect allele, a1 = reference/other allele
     is_big40_schema = colmap.get("P", "").lower() == "pval(-log10)"
     if is_big40_schema:
         out["A1"] = df[colmap["A2"]].astype(str).str.strip().str.upper()
@@ -131,15 +127,16 @@ def clean_chunk(
     p_col = colmap["P"]
     if p_col.lower() in {"neg_log_10_p_value", "pval(-log10)"}:
         neg_log_p = pd.to_numeric(df[p_col], errors="coerce")
-        out["P"] = np.power(10.0, -neg_log_p)
+        out["P"] = np.where(neg_log_p >= 0, np.power(10.0, -np.minimum(neg_log_p, 308.0)), np.nan)
     else:
         out["P"] = pd.to_numeric(df[p_col], errors="coerce")
 
     out["EAF"] = pd.to_numeric(df[colmap["EAF"]], errors="coerce") if "EAF" in colmap else np.nan
     out["N"] = pd.to_numeric(df[colmap["N"]], errors="coerce") if "N" in colmap else float(default_n)
-    out["INFO"] = pd.to_numeric(df[colmap["INFO"]], errors="coerce") if "INFO" in colmap else 1.0
+    out["INFO"] = pd.to_numeric(df[colmap["INFO"]], errors="coerce") if "INFO" in colmap else np.nan
 
-    # Derive BETA/SE/Z cleanly (supports Z-only sumstats via Zhu et al. 2016 standardized formula)
+    # Effect size / SE / Z derivation
+    scale_note = "beta_se"
     if "SE" in colmap and ("BETA" in colmap or "OR" in colmap):
         out["SE"] = pd.to_numeric(df[colmap["SE"]], errors="coerce")
         if "BETA" in colmap:
@@ -147,6 +144,7 @@ def clean_chunk(
         else:
             or_vals = pd.to_numeric(df[colmap["OR"]], errors="coerce")
             out["BETA"] = np.where(or_vals > 0, np.log(or_vals), np.nan)
+            scale_note = "logOR_from_OR_assuming_logOR_SE"
         out["Z"] = out["BETA"] / out["SE"]
     elif "Z" in colmap:
         z_vals = pd.to_numeric(df[colmap["Z"]], errors="coerce")
@@ -157,11 +155,11 @@ def clean_chunk(
         denom = 2.0 * eaf_v * (1.0 - eaf_v) * (n_v + z_v * z_v)
         out["SE"] = np.where(denom > 0, 1.0 / np.sqrt(denom), np.nan)
         out["BETA"] = z_v * out["SE"]
+        scale_note = "std_beta_se_reconstructed_from_Z_EAF_N"
     else:
         raise ValueError("GWAS file must contain (BETA/OR + SE) or (Z + EAF + N).")
 
     if "SNP" in colmap:
-        # Handle FinnGen multi-rsid strings like "rs123,rs456" -> keep first
         snp_series = df[colmap["SNP"]].astype(str).str.strip().str.split(",").str[0]
         missing_snp = snp_series.isin(["", "nan", "None", "NA", "."])
         fallback_id = (
@@ -177,27 +175,40 @@ def clean_chunk(
             + ":" + out["A1"] + ":" + out["A2"]
         )
 
-    # Core validity filters
+    # Preserve numerical underflow P == 0 when |Z| > 10 (e.g., extreme APOE hits)
+    p_underflow = (out["P"] == 0.0) & (out["Z"].abs() > 10.0)
+    n_p_underflow = int(p_underflow.sum())
+    p_valid = ((out["P"] > 0.0) & (out["P"] <= 1.0)) | p_underflow
+
+    # Filter INFO only when non-null
+    info_valid = out["INFO"].isna() | (out["INFO"] >= info_min)
+
     valid = (
         out["SNP"].notna()
         & out["CHR"].between(1, 22)
         & out["BP"].notna()
         & out["BETA"].notna()
+        & np.isfinite(out["BETA"])
         & (out["SE"] > 0)
-        & (out["P"] > 0)
-        & (out["P"] <= 1.0)
+        & np.isfinite(out["SE"])
+        & np.isfinite(out["Z"])
+        & p_valid
         & (out["N"] > 0)
         & out["A1"].isin(VALID_BASES)
         & out["A2"].isin(VALID_BASES)
         & (out["A1"] != out["A2"])
-        & (out["INFO"] >= info_min)
+        & info_valid
     )
     out = out.loc[valid].copy()
     if out.empty:
-        return out, out
+        return out, out, {"n_p_underflow": n_p_underflow, "n_pz_discordant": 0, "scale_note": scale_note}
 
-    # MAF & strand-ambiguous palindromic filter
-    has_eaf = out["EAF"].notna()
+    # Replace P == 0 underflow with safe positive floor 1e-300 (preserves SNP for PLINK/MR while retaining exact Z)
+    out["P_UNDERFLOW"] = (out["P"] == 0.0).astype(int)
+    out.loc[out["P"] == 0.0, "P"] = 1e-300
+
+    # MAF & strand-ambiguous palindromic filter (only when directional EAF is available)
+    has_eaf = out["EAF"].notna() & (out["EAF"] > 0) & (out["EAF"] < 1)
     if has_eaf.any():
         eaf = out["EAF"].to_numpy()
         maf = np.minimum(eaf, 1.0 - eaf)
@@ -208,9 +219,13 @@ def clean_chunk(
         out = out.loc[keep].copy()
 
     if out.empty:
-        return out, out
+        return out, out, {"n_p_underflow": n_p_underflow, "n_pz_discordant": 0, "scale_note": scale_note}
 
-    out["Z"] = out["BETA"] / out["SE"]
+    # Wald P vs reported P diagnostic (do not overwrite reported P; allows SPA/LMM)
+    p_wald = np.maximum(2.0 * norm.sf(np.abs(out["Z"].to_numpy(dtype=np.float64))), 1e-300)
+    p_rep = np.maximum(out["P"].to_numpy(dtype=np.float64), 1e-300)
+    n_pz_discordant = int((np.abs(np.log10(p_rep) - np.log10(p_wald)) > 1.0).sum())
+
     out["CHR"] = out["CHR"].astype(int)
     out["BP"] = out["BP"].astype(int)
 
@@ -223,7 +238,13 @@ def clean_chunk(
         & (full_df["BP"] <= apoe_win[2])
     )
     no_apoe_df = full_df.loc[~in_apoe].copy()
-    return full_df, no_apoe_df
+
+    diag = {
+        "n_p_underflow": n_p_underflow,
+        "n_pz_discordant": n_pz_discordant,
+        "scale_note": scale_note,
+    }
+    return full_df, no_apoe_df, diag
 
 
 def harmonize_gwas(
@@ -237,7 +258,7 @@ def harmonize_gwas(
     palindromic_eaf_band: tuple[float, float] = (0.42, 0.58),
     chunksize: int = 1_000_000,
 ) -> dict:
-    print(f"\n[Stage 0 QC] Loading {trait_name} ({build}) from {input_path}")
+    print(f"\n[Stage 0 QC v3.2] Loading {trait_name} ({build}) from {input_path}")
     sep = detect_delimiter(input_path)
     comp = "gzip" if is_gzip_file(input_path) else None
     header_df = pd.read_csv(input_path, sep=sep, compression=comp, nrows=5, low_memory=False)
@@ -258,7 +279,7 @@ def harmonize_gwas(
     usecols = sorted(set(colmap.values()))
     mhc_win = MHC_WINDOWS[build]
     apoe_win = APOE_WINDOWS[build]
-    out_cols = ["SNP", "CHR", "BP", "A1", "A2", "BETA", "SE", "Z", "P", "EAF", "N"]
+    out_cols = ["SNP", "CHR", "BP", "A1", "A2", "BETA", "SE", "Z", "P", "EAF", "N", "INFO", "P_UNDERFLOW"]
 
     output_dir.mkdir(parents=True, exist_ok=True)
     full_path = output_dir / f"{trait_name}_clean_full.tsv.gz"
@@ -271,7 +292,10 @@ def harmonize_gwas(
     chi2_vals_full: list[np.ndarray] = []
     n_gws_full = 0
     n_gws_no_apoe = 0
+    total_p_underflow = 0
+    total_pz_discordant = 0
     max_abs_z = 0.0
+    scale_note = ""
 
     with gzip.open(full_path, "wt", encoding="utf-8") as fh_full, gzip.open(
         no_apoe_path, "wt", encoding="utf-8"
@@ -289,22 +313,27 @@ def harmonize_gwas(
         )
         for chunk in reader:
             raw_rows += len(chunk)
-            full_c, no_apoe_c = clean_chunk(
+            full_c, no_apoe_c, diag = clean_chunk(
                 chunk, colmap, default_n, maf_min, info_min,
                 palindromic_eaf_band, mhc_win, apoe_win,
             )
+            total_p_underflow += diag["n_p_underflow"]
+            total_pz_discordant += diag["n_pz_discordant"]
+            scale_note = diag["scale_note"]
             if full_c.empty:
                 continue
 
-            # Deduplicate SNPs across chunks
+            # Deduplicate SNPs strictly in both full and noAPOE tracks
             full_c = full_c.drop_duplicates(subset=["SNP"], keep="first")
             is_new = ~full_c["SNP"].isin(seen_snps)
             full_c = full_c.loc[is_new]
             if full_c.empty:
                 continue
-            seen_snps.update(full_c["SNP"].tolist())
+            new_ids = set(full_c["SNP"].tolist())
+            seen_snps.update(new_ids)
 
-            no_apoe_c = no_apoe_c.loc[no_apoe_c["SNP"].isin(full_c["SNP"])]
+            no_apoe_c = no_apoe_c.drop_duplicates(subset=["SNP"], keep="first")
+            no_apoe_c = no_apoe_c.loc[no_apoe_c["SNP"].isin(new_ids)]
 
             full_c[out_cols].to_csv(fh_full, sep="\t", index=False, header=False)
             if not no_apoe_c.empty:
@@ -325,14 +354,20 @@ def harmonize_gwas(
     summary = {
         "trait": trait_name,
         "genome_build": build,
+        "needs_grch37_liftover_for_lava": build != "GRCh37",
+        "has_info_col": "INFO" in colmap,
+        "has_eaf_col": "EAF" in colmap,
+        "effect_scale_note": scale_note,
         "raw_rows": raw_rows,
         "clean_full_rows": full_rows,
         "clean_noAPOE_rows": no_apoe_rows,
-        "lambda_gc_full": round(lambda_gc, 4),
-        "mean_chi2_full": round(mean_chi2, 4),
+        "n_p_underflow_preserved": total_p_underflow,
+        "p_z_discordant_frac": round(total_pz_discordant / max(full_rows, 1), 6),
+        "lambda_gc_full": round(lambda_gc, 6),
+        "mean_chi2_full": round(mean_chi2, 6),
         "n_gws_snps_full": n_gws_full,
         "n_gws_snps_noAPOE": n_gws_no_apoe,
-        "max_abs_z_full": round(max_abs_z, 2),
+        "max_abs_z_full": round(max_abs_z, 4),
         "full_path": str(full_path),
         "no_apoe_path": str(no_apoe_path),
     }
@@ -342,14 +377,15 @@ def harmonize_gwas(
 
     print(
         f"  Raw: {raw_rows:,} -> Clean full: {full_rows:,} -> noAPOE: {no_apoe_rows:,}\n"
-        f"  lambda_GC={lambda_gc:.3f} | mean_chi2={mean_chi2:.3f} | "
-        f"GWS SNPs (full/noAPOE)={n_gws_full:,}/{n_gws_no_apoe:,} | max|Z|={max_abs_z:.2f}"
+        f"  lambda_GC={lambda_gc:.4f} | mean_chi2={mean_chi2:.4f} | "
+        f"P_underflow_saved={total_p_underflow} | P_Z_disc={summary['p_z_discordant_frac']:.4f} | "
+        f"GWS(full/noAPOE)={n_gws_full:,}/{n_gws_no_apoe:,} | max|Z|={max_abs_z:.2f}"
     )
     return summary
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stage 0 streaming GWAS QC & harmonization (v3.1).")
+    parser = argparse.ArgumentParser(description="Stage 0 streaming GWAS QC & harmonization (v3.2 audited).")
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--outdir", type=Path, default=Path("data/clean_gwas"))
     parser.add_argument("--trait", type=str, required=True)
