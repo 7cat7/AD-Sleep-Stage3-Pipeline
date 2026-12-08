@@ -1,0 +1,82 @@
+name: Stage 4 (RQ3 Mechanism) — Pan-Lineage Cortical & Choroid Plexus Gene-Set Enrichment
+
+on:
+  workflow_dispatch:
+
+jobs:
+  stage4-rq3-cellular:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup || true
+
+      - name: Install rclone & Python deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rclone
+          pip install -q pandas numpy scipy
+
+      - name: Download GRCh37 protein-coding gene coordinates (GENCODE v19 / NCBI37)
+        run: |
+          mkdir -p work/ref work/clean work/stage4_cellular
+          curl -fSL -o work/ref/gencode.v19.gtf.gz \
+            "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_19/gencode.v19.annotation.gtf.gz"
+          python - << 'EOF'
+          import gzip, re
+          out = open("work/ref/gencode_v19_genes.bed", "w")
+          with gzip.open("work/ref/gencode.v19.gtf.gz", "rt") as fh:
+              for line in fh:
+                  if line.startswith("#"): continue
+                  parts = line.rstrip("\n").split("\t")
+                  if parts[2] != "gene": continue
+                  if 'gene_type "protein_coding"' not in parts[8]: continue
+                  m = re.search(r'gene_name "([^"]+)"', parts[8])
+                  if not m: continue
+                  out.write(f"{parts[0]}\t{parts[3]}\t{parts[4]}\t{m.group(1)}\n")
+          out.close()
+          print("Extracted protein-coding genes:", sum(1 for _ in open("work/ref/gencode_v19_genes.bed")))
+          EOF
+
+      - name: Configure rclone Google Drive remote
+        env:
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+        run: |
+          mkdir -p ~/.config/rclone
+          echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+
+      - name: Pull harmonized GWAS & 1000G EUR bim from Google Drive
+        timeout-minutes: 35
+        run: |
+          rclone copy "gdrive:AD_Sleep_Stage3/data/ref_panels/" work/ref/ \
+            --include "g1000_eur.bim" --transfers 2 --timeout 2m --retries 5
+          rclone copy "gdrive:AD_Sleep_Stage3/data/clean_gwas/" work/clean/ \
+            --include "*_clean_full.tsv.gz" \
+            --transfers 4 --checkers 8 --tpslimit 4 --drive-pacer-min-sleep 100ms \
+            --timeout 2m --retries 5 --stats 30s --stats-one-line
+
+      - name: Run Stage 4 Pan-Lineage Cellular Grounding
+        timeout-minutes: 45
+        run: |
+          python scripts/04_stage4_magma_celltype.py \
+            --clean-dir work/clean \
+            --bim work/ref/g1000_eur.bim \
+            --gene-bed work/ref/gencode_v19_genes.bed \
+            --outdir work/stage4_cellular
+
+      - name: Push Stage 4 results to Google Drive
+        timeout-minutes: 15
+        run: |
+          rclone copy work/stage4_cellular/ "gdrive:AD_Sleep_Stage3/results/04_stage4_cellular/" \
+            --transfers 2 --tpslimit 2 --timeout 2m --retries 5
+
+      - name: Upload Stage 4 GitHub Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage4_rq3_cellular_results
+          path: work/stage4_cellular/
+          retention-days: 30
