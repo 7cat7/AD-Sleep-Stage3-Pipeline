@@ -1,0 +1,284 @@
+#!/usr/bin/env Rscript
+# Stage 3 (v3.2 — RQ2 Guardrail): Vertical Causality vs. Horizontal Pleiotropy Dissection
+#   1. Maps GRCh38 traits (AD_Bellenguez2022, AD_FinnGen_R12, OSA_FinnGen_R12) to GRCh37 via g1000_eur.bim rsIDs
+#   2. Runs LAVA local genetic correlation across 2,495 LD blocks (with Stage 0.5 LDSC overlap matrix)
+#   3. Runs within-block pairwise coloc::coloc.abf (PP.H4 > 0.80) on all LAVA-FDR<0.05 & lead-IV shared loci
+#   4. Runs Leave-Locus-Out MR (LLO-MR) excluding all LAVA/coloc-positive shared blocks to separate
+#      polygenic vertical causality from localized horizontal pleiotropy.
+
+suppressPackageStartupMessages({
+  library(data.table)
+  library(coloc)
+  library(LAVA)
+})
+
+args <- commandArgs(trailingOnly = TRUE)
+clean_dir  <- if (length(args) >= 1) args[1] else "work/clean"
+ref_dir    <- if (length(args) >= 2) args[2] else "work/ref"
+ldsc_i_csv <- if (length(args) >= 3) args[3] else "work/power_gate/Stage0_5_LDSC_Overlap_Intercepts_full.csv"
+loci_file  <- if (length(args) >= 4) args[4] else "work/ref/blocks_s2500_m25_f1_w200.GRCh37_hg19.locfile"
+out_dir    <- if (length(args) >= 5) args[5] else "work/stage3_pleiotropy"
+
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+bfile <- file.path(ref_dir, "g1000_eur")
+
+# Core causal-spine traits for LAVA (keep focused to 10 key traits so 2,495 blocks run in ~25-40 min)
+lava_traits <- c(
+  "Accel_SleepFrag_Jones2019",
+  "Chronotype_Jones2019",
+  "Daytime_Nap_Dashti2021",
+  "Insomnia_Watanabe2022",
+  "DTI_ALPS_Mean_Huang2025",
+  "PVS_WM_Duperron2023",
+  "CPV_LH_BIG40",
+  "AD_IGAP_Kunkle2019",
+  "AD_FinnGen_R12",
+  "AD_Bellenguez2022",
+  "CSF_ptau_Jansen2022"
+)
+
+# Load 1000G EUR bim for deterministic GRCh37 coordinate alignment (handles GRCh38 AD traits cleanly)
+message("[Stage 3] Loading g1000_eur.bim for GRCh37 coordinate alignment...")
+bim <- fread(paste0(bfile, ".bim"), col.names = c("CHR37", "SNP", "CM", "BP37", "BIM_A1", "BIM_A2"))
+setkey(bim, SNP)
+
+# Prepare LAVA-formatted sumstats (SNP, A1, A2, N, Z, P, CHR, BP in GRCh37)
+lava_ss_dir <- file.path(out_dir, "lava_sumstats")
+dir.create(lava_ss_dir, recursive = TRUE, showWarnings = FALSE)
+
+avail_traits <- character(0)
+ss_paths <- character(0)
+for (tr in lava_traits) {
+  fp <- file.path(clean_dir, paste0(tr, "_clean_full.tsv.gz"))
+  if (!file.exists(fp)) next
+  dt <- fread(fp, select = c("SNP", "A1", "A2", "BETA", "SE", "Z", "P", "N", "EAF"))
+  dt <- dt[grepl("^rs", SNP) & is.finite(Z) & is.finite(N) & N > 0]
+  setkey(dt, SNP)
+  m <- merge(dt, bim[, .(SNP, CHR = CHR37, BP = BP37)], by = "SNP")
+  out_ss <- file.path(lava_ss_dir, paste0(tr, ".lava.tsv.gz"))
+  fwrite(m[, .(SNP, A1, A2, N, Z, P, CHR, BP, BETA, SE, EAF)], out_ss, sep = "\t")
+  avail_traits <- c(avail_traits, tr)
+  ss_paths <- c(ss_paths, out_ss)
+}
+message(sprintf("[Stage 3] Prepared %d traits for LAVA.", length(avail_traits)))
+
+# Binary trait case/control counts (approx) vs continuous (NA)
+case_map <- list(
+  AD_IGAP_Kunkle2019    = c(cases = 21982, controls = 41944),
+  AD_FinnGen_R12        = c(cases = 15880, controls = 437853),
+  AD_Bellenguez2022     = c(cases = 85934, controls = 401577),
+  Insomnia_Watanabe2022 = c(cases = 109548, controls = 277440),
+  PVS_WM_Duperron2023   = c(cases = 10024, controls = 30071)
+)
+
+info_df <- data.frame(
+  phenotype = avail_traits,
+  cases     = sapply(avail_traits, function(x) if (x %in% names(case_map)) case_map[[x]][["cases"]] else NA_real_),
+  controls  = sapply(avail_traits, function(x) if (x %in% names(case_map)) case_map[[x]][["controls"]] else NA_real_),
+  filename  = ss_paths,
+  stringsAsFactors = FALSE
+)
+info_file <- file.path(out_dir, "lava_input_info.txt")
+fwrite(info_df, info_file, sep = "\t")
+
+# Sample overlap matrix from Stage 0.5 LDSC
+overlap_file <- NULL
+if (file.exists(ldsc_i_csv)) {
+  raw_I <- as.matrix(read.csv(ldsc_i_csv, row.names = 1, check.names = FALSE))
+  if (all(avail_traits %in% rownames(raw_I))) {
+    sub_I <- raw_I[avail_traits, avail_traits, drop = FALSE]
+    d_I <- sqrt(pmax(diag(sub_I), 1e-6))
+    sub_I <- sub_I / outer(d_I, d_I)
+    diag(sub_I) <- 1.0
+    sub_I[sub_I > 1] <- 1.0; sub_I[sub_I < -1] <- -1.0
+    overlap_file <- file.path(out_dir, "lava_overlap_matrix.txt")
+    write.table(round(sub_I, 5), overlap_file, quote = FALSE, sep = "\t")
+  }
+}
+
+message("[Stage 3A] Running LAVA across 2,495 LD blocks...")
+loci <- read.loci(loci_file)
+input <- process.input(
+  input.info.file = info_file,
+  sample.overlap.file = overlap_file,
+  ref.prefix = bfile,
+  phenos = avail_traits
+)
+
+n_loci <- nrow(loci)
+univ_p_thresh <- 0.05 / n_loci
+univ_list <- list()
+bivar_list <- list()
+u_idx <- 1L; b_idx <- 1L
+
+for (i in seq_len(n_loci)) {
+  if (i %% 250 == 0) message(sprintf("  LAVA progress: %d / %d blocks (bivar hits=%d)", i, n_loci, b_idx - 1L))
+  locus <- tryCatch(process.locus(loci[i, ], input), error = function(e) NULL)
+  if (is.null(locus)) next
+  loc_info <- data.frame(
+    locus = locus$id, chr = locus$chr, start = locus$start, stop = locus$stop,
+    n.snps = locus$n.snps, n.pcs = locus$K
+  )
+  ub <- tryCatch(run.univ.bivar(locus, univ.thresh = univ_p_thresh), error = function(e) NULL)
+  if (is.null(ub)) next
+  if (!is.null(ub$univ) && nrow(ub$univ) > 0) {
+    univ_list[[u_idx]] <- cbind(loc_info, ub$univ); u_idx <- u_idx + 1L
+  }
+  if (!is.null(ub$bivar) && nrow(ub$bivar) > 0) {
+    bivar_list[[b_idx]] <- cbind(loc_info, ub$bivar); b_idx <- b_idx + 1L
+  }
+}
+
+univ_df  <- if (length(univ_list) > 0) rbindlist(univ_list, fill = TRUE) else data.table()
+bivar_df <- if (length(bivar_list) > 0) rbindlist(bivar_list, fill = TRUE) else data.table()
+if (nrow(bivar_df) > 0) {
+  bivar_df[, fdr := p.adjust(p, method = "BH")]
+  bivar_df <- bivar_df[order(p)]
+}
+fwrite(univ_df,  file.path(out_dir, "Stage3_LAVA_Univariate.csv"))
+fwrite(bivar_df, file.path(out_dir, "Stage3_LAVA_Bivariate.csv"))
+message(sprintf("[Stage 3A] LAVA complete: %d univariate rows, %d bivariate tests (%d BH-FDR < 0.05).",
+                nrow(univ_df), nrow(bivar_df), if (nrow(bivar_df) > 0) sum(bivar_df$fdr < 0.05, na.rm = TRUE) else 0L))
+
+message("[Stage 3B] Running within-block pairwise coloc.abf on LAVA FDR < 0.05 (or top 50 nominal P < 0.01) pairs...")
+ss_cache <- new.env(parent = emptyenv())
+load_ss <- function(tr) {
+  if (exists(tr, envir = ss_cache)) return(get(tr, envir = ss_cache))
+  dt <- fread(file.path(lava_ss_dir, paste0(tr, ".lava.tsv.gz")))
+  setkey(dt, CHR, BP)
+  assign(tr, dt, envir = ss_cache)
+  dt
+}
+
+coloc_targets <- if (nrow(bivar_df) > 0) {
+  sig <- bivar_df[fdr < 0.05]
+  if (nrow(sig) > 0) sig else bivar_df[p < 0.01][1:min(50, .N)]
+} else data.table()
+
+coloc_rows <- list(); c_idx <- 1L
+if (nrow(coloc_targets) > 0) {
+  for (r in seq_len(nrow(coloc_targets))) {
+    row_i <- coloc_targets[r]
+    t1 <- as.character(row_i$phen1); t2 <- as.character(row_i$phen2)
+    ch <- as.integer(row_i$chr); st <- as.integer(row_i$start); en <- as.integer(row_i$stop)
+    d1 <- load_ss(t1)[CHR == ch & BP >= st & BP <= en & is.finite(BETA) & is.finite(SE) & SE > 0]
+    d2 <- load_ss(t2)[CHR == ch & BP >= st & BP <= en & is.finite(BETA) & is.finite(SE) & SE > 0]
+    m <- merge(d1, d2, by = "SNP", suffixes = c("_1", "_2"))
+    if (nrow(m) < 20) next
+    same <- (m$A1_1 == m$A1_2) & (m$A2_1 == m$A2_2)
+    swap <- (m$A1_1 == m$A2_2) & (m$A2_1 == m$A1_2)
+    m <- m[same | swap]
+    if (nrow(m) < 20) next
+    m[, BETA_2h := ifelse(A1_1 == A1_2, BETA_2, -BETA_2)]
+    maf1 <- ifelse(is.finite(m$EAF_1) & m$EAF_1 > 0 & m$EAF_1 < 1, pmin(m$EAF_1, 1 - m$EAF_1), 0.2)
+    maf2 <- ifelse(is.finite(m$EAF_2) & m$EAF_2 > 0 & m$EAF_2 < 1, pmin(m$EAF_2, 1 - m$EAF_2), 0.2)
+
+    ds1 <- list(beta = m$BETA_1, varbeta = m$SE_1^2, snp = m$SNP, MAF = maf1, N = median(m$N_1, na.rm = TRUE),
+                type = if (t1 %in% names(case_map)) "cc" else "quant")
+    if (ds1$type == "cc") ds1$s <- case_map[[t1]][["cases"]] / (case_map[[t1]][["cases"]] + case_map[[t1]][["controls"]])
+    ds2 <- list(beta = m$BETA_2h, varbeta = m$SE_2^2, snp = m$SNP, MAF = maf2, N = median(m$N_2, na.rm = TRUE),
+                type = if (t2 %in% names(case_map)) "cc" else "quant")
+    if (ds2$type == "cc") ds2$s <- case_map[[t2]][["cases"]] / (case_map[[t2]][["cases"]] + case_map[[t2]][["controls"]])
+
+    res <- tryCatch(suppressWarnings(coloc.abf(ds1, ds2)), error = function(e) NULL)
+    if (is.null(res)) next
+    sm <- res$summary
+    coloc_rows[[c_idx]] <- data.table(
+      locus = row_i$locus, chr = ch, start = st, stop = en,
+      phen1 = t1, phen2 = t2, lava_rho = round(row_i$rho, 4), lava_p = row_i$p, lava_fdr = row_i$fdr,
+      nsnps = as.integer(sm["nsnps"]),
+      PP.H0 = round(sm["PP.H0.abf"], 4), PP.H1 = round(sm["PP.H1.abf"], 4),
+      PP.H2 = round(sm["PP.H2.abf"], 4), PP.H3 = round(sm["PP.H3.abf"], 4),
+      PP.H4 = round(sm["PP.H4.abf"], 4),
+      coloc_verdict = ifelse(sm["PP.H4.abf"] >= 0.80, "COLOCALIZED_H4",
+                      ifelse(sm["PP.H3.abf"] >= 0.80, "DISTINCT_VARIANTS_H3", "INCONCLUSIVE"))
+    )
+    c_idx <- c_idx + 1L
+  }
+}
+
+coloc_df <- if (length(coloc_rows) > 0) rbindlist(coloc_rows) else data.table()
+if (nrow(coloc_df) > 0) coloc_df <- coloc_df[order(-PP.H4)]
+fwrite(coloc_df, file.path(out_dir, "Stage3_Pairwise_Coloc_Results.csv"))
+message(sprintf("[Stage 3B] Saved %d coloc results (%d with PP.H4 >= 0.80).",
+                nrow(coloc_df), if (nrow(coloc_df) > 0) sum(coloc_df$PP.H4 >= 0.80) else 0L))
+
+message("[Stage 3C] Running Leave-Locus-Out MR (LLO-MR) excluding shared LAVA/coloc blocks...")
+# Identify all shared pleiotropic blocks (LAVA FDR < 0.05 or coloc PP.H4 >= 0.50)
+shared_blocks <- unique(rbind(
+  if (nrow(bivar_df) > 0) bivar_df[fdr < 0.05, .(chr, start, stop)] else data.table(chr=integer(), start=integer(), stop=integer()),
+  if (nrow(coloc_df) > 0) coloc_df[PP.H4 >= 0.50, .(chr, start, stop)] else data.table(chr=integer(), start=integer(), stop=integer())
+))
+
+run_llo_pair <- function(exp_t, out_t) {
+  e <- load_ss(exp_t); o <- load_ss(out_t)
+  sub <- e[P < 5e-8, .(SNP, P)]
+  if (nrow(sub) < 3) return(NULL)
+  tmp <- tempfile("llo_"); dir.create(tmp)
+  fwrite(sub, file.path(tmp, "a.tsv"), sep = "\t")
+  rc <- system2("plink", args = c("--bfile", bfile, "--clump", file.path(tmp, "a.tsv"),
+    "--clump-p1", "5e-8", "--clump-r2", "0.001", "--clump-kb", "10000",
+    "--clump-snp-field", "SNP", "--clump-field", "P", "--out", file.path(tmp, "o")),
+    stdout = FALSE, stderr = FALSE)
+  cf <- file.path(tmp, "o.clumped")
+  if (rc != 0 || !file.exists(cf)) { unlink(tmp, recursive = TRUE); return(NULL) }
+  ivs <- fread(cf)$SNP; unlink(tmp, recursive = TRUE)
+
+  m <- merge(e[SNP %in% ivs], o[SNP %in% ivs], by = "SNP", suffixes = c("_e", "_o"))
+  same <- (m$A1_e == m$A1_o) & (m$A2_e == m$A2_o); swap <- (m$A1_e == m$A2_o) & (m$A2_e == m$A1_o)
+  m <- m[same | swap]
+  if (nrow(m) < 3) return(NULL)
+  m[, BETA_oh := ifelse(A1_e == A1_o, BETA_o, -BETA_o)]
+
+  ivw_calc <- function(df) {
+    if (nrow(df) < 2) return(c(b = NA_real_, se = NA_real_, p = NA_real_))
+    w <- 1 / (df$SE_o^2)
+    b <- sum(w * df$BETA_e * df$BETA_oh) / sum(w * df$BETA_e^2)
+    q <- sum(w * (df$BETA_oh - b * df$BETA_e)^2)
+    se <- sqrt(max(1.0, q / (nrow(df) - 1)) / sum(w * df$BETA_e^2))
+    c(b = b, se = se, p = 2 * pnorm(-abs(b / se)))
+  }
+
+  orig <- ivw_calc(m)
+  in_shared <- rep(FALSE, nrow(m))
+  if (nrow(shared_blocks) > 0) {
+    for (k in seq_len(nrow(shared_blocks))) {
+      in_shared <- in_shared | (m$CHR_e == shared_blocks$chr[k] & m$BP_e >= shared_blocks$start[k] & m$BP_e <= shared_blocks$stop[k])
+    }
+  }
+  llo <- ivw_calc(m[!in_shared])
+  data.table(
+    exposure = exp_t, outcome = out_t,
+    n_iv_orig = nrow(m), n_iv_removed = sum(in_shared), n_iv_llo = sum(!in_shared),
+    orig_beta = round(orig["b"], 4), orig_p = signif(orig["p"], 3),
+    llo_beta = round(llo["b"], 4), llo_p = signif(llo["p"], 3),
+    pleiotropy_verdict = ifelse(
+      sum(in_shared) == 0, "NO_SHARED_BLOCK_OVERLAP",
+      ifelse(is.finite(orig["p"]) & orig["p"] < 0.05 & is.finite(llo["p"]) & llo["p"] < 0.05,
+             "POLYGENIC_VERTICAL_PERSISTS",
+             ifelse(is.finite(orig["p"]) & orig["p"] < 0.05 & (!is.finite(llo["p"]) | llo["p"] >= 0.05),
+                    "COLLAPSED_LOCAL_PLEIOTROPY", "NULL_BOTH"))
+    )
+  )
+}
+
+llo_pairs <- list(
+  c("Chronotype_Jones2019", "AD_IGAP_Kunkle2019"),
+  c("Chronotype_Jones2019", "AD_FinnGen_R12"),
+  c("Chronotype_Jones2019", "AD_Bellenguez2022"),
+  c("Daytime_Nap_Dashti2021", "AD_IGAP_Kunkle2019"),
+  c("Daytime_Nap_Dashti2021", "AD_FinnGen_R12"),
+  c("Daytime_Nap_Dashti2021", "AD_Bellenguez2022"),
+  c("Insomnia_Watanabe2022", "AD_IGAP_Kunkle2019"),
+  c("Insomnia_Watanabe2022", "AD_FinnGen_R12"),
+  c("Insomnia_Watanabe2022", "AD_Bellenguez2022"),
+  c("DTI_ALPS_Mean_Huang2025", "AD_IGAP_Kunkle2019"),
+  c("DTI_ALPS_Mean_Huang2025", "AD_FinnGen_R12"),
+  c("CPV_LH_BIG40", "AD_IGAP_Kunkle2019"),
+  c("CPV_LH_BIG40", "AD_FinnGen_R12"),
+  c("PVS_WM_Duperron2023", "AD_IGAP_Kunkle2019")
+)
+
+llo_res <- rbindlist(lapply(llo_pairs, function(p) run_llo_pair(p[1], p[2])), fill = TRUE)
+fwrite(llo_res, file.path(out_dir, "Stage3_LeaveLocusOut_MR.csv"))
+print(llo_res)
