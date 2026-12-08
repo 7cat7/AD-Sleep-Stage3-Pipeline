@@ -1,0 +1,120 @@
+name: Stage 0.5 — Power, IV Strength Gate, Dual-Track LDSC & MVMR Conditional F
+
+on:
+  workflow_dispatch:
+
+jobs:
+  stage0-5-power-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free runner disk space (~30 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup || true
+          df -h
+
+      - name: Install system tools, PLINK 1.9, rclone & R base deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rclone unzip libcurl4-openssl-dev libssl-dev libxml2-dev \
+            r-base r-cran-data.table r-cran-dplyr r-cran-lavaan r-cran-devtools \
+            r-cran-stringr r-cran-gtools r-cran-matrix r-cran-readr r-cran-tidyr
+          pip install -q pandas numpy scipy tabulate
+          wget -q -O /tmp/plink.zip "https://s3.amazonaws.com/plink1-assets/plink_linux_x86_64_20241022.zip"
+          sudo unzip -qo /tmp/plink.zip -d /usr/local/bin/
+          sudo chmod +x /usr/local/bin/plink
+          plink --version | head -n 1
+
+      - name: Cache R genetics packages
+        uses: actions/cache@v4
+        with:
+          path: ~/R/library
+          key: r-genetics-stage05-v1-${{ runner.os }}
+
+      - name: Install GenomicSEM and MVMR R packages
+        run: |
+          mkdir -p ~/R/library
+          Rscript -e '
+            .libPaths(c("~/R/library", .libPaths()))
+            options(Ncpus = parallel::detectCores())
+            if (!requireNamespace("GenomicSEM", quietly = TRUE))
+              remotes::install_github("GenomicSEM/GenomicSEM", lib = "~/R/library", upgrade = "never")
+            if (!requireNamespace("MVMR", quietly = TRUE))
+              remotes::install_github("WSpiller/MVMR", lib = "~/R/library", upgrade = "never")
+            stopifnot(requireNamespace("GenomicSEM", quietly = TRUE), requireNamespace("MVMR", quietly = TRUE))
+          '
+
+      - name: Configure rclone Google Drive remote
+        env:
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+        run: |
+          mkdir -p ~/.config/rclone
+          echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+
+      - name: Pull harmonized GWAS & reference panels from Google Drive
+        timeout-minutes: 45
+        run: |
+          mkdir -p work/clean work/ref work/power_gate work/munged
+          rclone copy "gdrive:AD_Sleep_Stage3/data/ref_panels/" work/ref/ \
+            --transfers 4 --checkers 8 --tpslimit 4 --drive-pacer-min-sleep 100ms \
+            --timeout 2m --contimeout 30s --retries 5 --stats 30s --stats-one-line
+          rclone copy "gdrive:AD_Sleep_Stage3/data/clean_gwas/" work/clean/ \
+            --transfers 4 --checkers 8 --tpslimit 4 --drive-pacer-min-sleep 100ms \
+            --timeout 2m --contimeout 30s --retries 5 --stats 30s --stats-one-line
+          echo "Clean files pulled: $(ls -1 work/clean/*.tsv.gz | wc -l)"
+          df -h
+
+      - name: Stage 0.5A — PLINK IV Clumping & Initial Power Gate
+        timeout-minutes: 60
+        run: |
+          python scripts/00_5_power_iv_gate.py \
+            --clean-dir work/clean \
+            --outdir work/power_gate \
+            --plink plink \
+            --bfile work/ref/g1000_eur
+
+      - name: Stage 0.5B — Dual-Track Liability-Scale GenomicSEM::ldsc
+        timeout-minutes: 90
+        env:
+          R_LIBS_USER: ~/R/library
+        run: |
+          Rscript scripts/00_5_run_ldsc.R work/clean work/ref work/power_gate work/munged
+
+      - name: Stage 0.5C — Block-Wise MVMR Sanderson-Windmeijer Conditional F
+        timeout-minutes: 45
+        env:
+          R_LIBS_USER: ~/R/library
+        run: |
+          Rscript scripts/00_5_mvmr_cond_f.R \
+            work/clean \
+            work/ref/g1000_eur \
+            work/power_gate/Stage0_5_LDSC_Overlap_Intercepts_full.csv \
+            work/power_gate/Stage0_5_MVMR_Conditional_F.csv
+
+      - name: Stage 0.5D — Final Merged Go/No-Go Table & MDE Power Grid
+        timeout-minutes: 30
+        run: |
+          python scripts/00_5_power_iv_gate.py \
+            --clean-dir work/clean \
+            --outdir work/power_gate \
+            --plink plink \
+            --bfile work/ref/g1000_eur \
+            --ldsc-csv work/power_gate/Stage0_5_LDSC_Univariate_h2.csv \
+            --cond-f-csv work/power_gate/Stage0_5_MVMR_Conditional_F.csv
+
+      - name: Push Stage 0.5 results to Google Drive
+        timeout-minutes: 20
+        run: |
+          rclone copy work/power_gate/ "gdrive:AD_Sleep_Stage3/results/00_5_power_gate/" \
+            --transfers 2 --drive-chunk-size 64M --tpslimit 2 --drive-pacer-min-sleep 200ms \
+            --timeout 2m --contimeout 30s --retries 5 --stats 30s --stats-one-line
+
+      - name: Upload Stage 0.5 GitHub Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage0_5_power_gate_results
+          path: work/power_gate/
+          retention-days: 30
