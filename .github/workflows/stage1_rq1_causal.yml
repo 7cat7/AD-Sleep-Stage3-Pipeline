@@ -51,19 +51,26 @@ jobs:
           chmod 600 ~/.config/rclone/rclone.conf
 
       - name: Pull harmonized GWAS, reference panels & Stage 0.5 LDSC matrix
-        timeout-minutes: 45
+        timeout-minutes: 55
         run: |
           mkdir -p work/clean work/ref work/power_gate work/stage1_mr
-          rclone copy "gdrive:AD_Sleep_Stage3/data/ref_panels/" work/ref/ \
-            --include "g1000_eur.*" \
-            --transfers 4 --tpslimit 4 --drive-pacer-min-sleep 100ms --timeout 2m --retries 5
-          rclone copy "gdrive:AD_Sleep_Stage3/results/00_5_power_gate/" work/power_gate/ \
-            --include "Stage0_5_LDSC_Overlap_Intercepts_*.csv" \
-            --transfers 2 --tpslimit 4 --timeout 2m --retries 5 || true
-          rclone copy "gdrive:AD_Sleep_Stage3/data/clean_gwas/" work/clean/ \
-            --include "*_clean_*.tsv.gz" \
-            --transfers 4 --checkers 8 --tpslimit 4 --drive-pacer-min-sleep 100ms \
-            --timeout 2m --contimeout 30s --retries 5 --stats 30s --stats-one-line
+          rclone_retry() {
+            for i in 1 2 3 4 5 6; do
+              if rclone copy "$1" "$2" \
+                --drive-root-folder-id "$3" $4 \
+                --transfers 3 --checkers 6 --tpslimit 3 --drive-pacer-min-sleep 200ms \
+                --low-level-retries 15 --retries 10 --retries-sleep 15s \
+                --timeout 2m --contimeout 30s --stats 30s --stats-one-line; then
+                return 0
+              fi
+              echo "[WARN] rclone copy attempt $i failed; sleeping 30s..."
+              sleep 30
+            done
+            return 1
+          }
+          rclone_retry "gdrive:" work/ref/ "1hrKU4Cxn-hu1EF3fM91Zn_gIh-4V0XaX" "--include g1000_eur.*"
+          rclone_retry "gdrive:" work/power_gate/ "1mUrwbHI8EzVjCnAYiiAoJh5ygAcJ8H9n" "--include Stage0_5_LDSC_Overlap_Intercepts_*.csv" || true
+          rclone_retry "gdrive:" work/clean/ "1dlTgFpsbKSsuYRece4DGnkYNnYHC_bgV" "--include *_clean_*.tsv.gz"
 
       - name: Run Stage 1 Bidirectional MR, Block-Wise MVMR & Survival-Bias Check
         timeout-minutes: 150
