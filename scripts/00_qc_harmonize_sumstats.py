@@ -38,11 +38,11 @@ APOE_WINDOWS = {
 # Note: unsigned 'MAF' is intentionally excluded from directional EAF aliases
 COL_ALIASES = {
     "SNP": [
-        "hm_rsid", "SNP", "rsid", "RSID", "rs_id", "rsids",
+        "hm_rsid", "RSID_UKB", "SNP", "rsid", "RSID", "rs_id", "rsids",
         "variant_id", "MARKERNAME", "MarkerName", "ID", "Name",
     ],
     "CHR": ["hm_chrom", "CHR", "#chrom", "chrom", "CHROM", "chromosome", "chr"],
-    "BP": ["hm_pos", "BP", "pos", "POS", "base_pair_location", "position", "bp"],
+    "BP": ["hm_pos", "POS_b37", "BP", "pos", "POS", "base_pair_location", "position", "bp"],
     "A1": [
         "hm_effect_allele", "A1", "EFFECT_ALLELE", "effect_allele",
         "alt", "ALT", "EA", "Allele1", "allele1", "tested_allele",
@@ -51,7 +51,7 @@ COL_ALIASES = {
         "hm_other_allele", "A2", "OTHER_ALLELE", "other_allele", "ALLELE0", "allele0", "a0", "A0",
         "Non_Effect_allele", "non_effect_allele", "ref", "REF", "NEA", "Allele2", "allele2",
     ],
-    "BETA": ["hm_beta", "BETA", "beta", "beta1", "BETA1", "EFFECT", "Effect", "b", "logOR", "LOGOR"],
+    "BETA": ["hm_beta", "EFFECT_SIZE", "BETA", "beta", "beta1", "BETA1", "EFFECT", "Effect", "b", "logOR", "LOGOR"],
     "OR": ["hm_odds_ratio", "OR", "odds_ratio", "OddsRatio"],
     "SE": ["SE", "se", "standard_error", "sebeta", "LOGOR_SE", "logor_se", "StdErr", "STDERR", "se_gc"],
     "Z": ["Z", "Zscore", "zscore", "z_score", "Z_STAT", "z"],
@@ -60,11 +60,11 @@ COL_ALIASES = {
         "P_BOLT_LMM", "P_BOLT_LMM_INF", "P_LINREG", "p", "neg_log_10_p_value", "pval(-log10)",
     ],
     "EAF": [
-        "hm_effect_allele_frequency", "EAF", "effect_allele_frequency", "A1FREQ", "a1freq",
-        "af_alt", "FRQ", "AF", "AF1", "Freq1", "eaf", "freq",
+        "hm_effect_allele_frequency", "POOLED_ALT_AF", "A1_FREQ", "EAF", "effect_allele_frequency",
+        "A1FREQ", "a1freq", "af_alt", "FRQ", "AF", "AF1", "Freq1", "eaf", "freq",
     ],
-    "N": ["N", "n", "sample_size", "N_TOTAL", "Neff", "N_eff", "OBS_CT", "n_complete_samples"],
-    "INFO": ["INFO", "info", "IMPINFO", "Rsq", "RSQ", "imp_info"],
+    "N": ["N", "n", "sample_size", "N_TOTAL", "Neff", "N_eff", "OBS_CT", "NMISS", "n_complete_samples"],
+    "INFO": ["INFO", "INFO_UKB", "info", "IMPINFO", "Rsq", "RSQ", "imp_info"],
 }
 
 
