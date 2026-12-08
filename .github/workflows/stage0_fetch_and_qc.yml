@@ -94,6 +94,7 @@ jobs:
             --url "${{ matrix.url }}" \
             --build "${{ matrix.build }}" \
             --default-n "${{ matrix.default_n }}" \
+            --col-prefix "${{ matrix.col_prefix }}" \
             --raw-dir work/raw \
             --clean-dir work/clean
 
