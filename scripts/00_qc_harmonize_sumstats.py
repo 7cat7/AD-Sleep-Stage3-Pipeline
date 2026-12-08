@@ -51,12 +51,12 @@ COL_ALIASES = {
         "hm_other_allele", "A2", "OTHER_ALLELE", "other_allele", "ALLELE0", "allele0", "a0", "A0",
         "Non_Effect_allele", "non_effect_allele", "ref", "REF", "NEA", "Allele2", "allele2",
     ],
-    "BETA": ["hm_beta", "EFFECT_SIZE", "BETA", "beta", "beta1", "BETA1", "EFFECT", "Effect", "b", "logOR", "LOGOR"],
+    "BETA": ["hm_beta", "EFFECT_SIZE", "BETA_SLEEPDURATION", "BETA", "beta", "beta1", "BETA1", "EFFECT", "Effect", "b", "logOR", "LOGOR"],
     "OR": ["hm_odds_ratio", "OR", "odds_ratio", "OddsRatio"],
-    "SE": ["SE", "se", "standard_error", "sebeta", "LOGOR_SE", "logor_se", "StdErr", "STDERR", "se_gc"],
+    "SE": ["SE_SLEEPDURATION", "SE", "se", "standard_error", "sebeta", "LOGOR_SE", "logor_se", "StdErr", "STDERR", "se_gc"],
     "Z": ["Z", "Zscore", "zscore", "z_score", "Z_STAT", "z"],
     "P": [
-        "P", "p_value", "Pvalue", "PVAL", "pval", "P_VALUE", "P-value",
+        "P_SLEEPDURATION", "P", "p_value", "Pvalue", "PVAL", "pval", "P_VALUE", "P-value",
         "P_BOLT_LMM", "P_BOLT_LMM_INF", "P_LINREG", "p", "neg_log_10_p_value", "pval(-log10)",
     ],
     "EAF": [
@@ -84,10 +84,28 @@ def detect_delimiter(path: Path) -> str:
     return r"\s+"
 
 
-def resolve_columns(columns: list[str]) -> dict[str, str]:
+def resolve_columns(columns: list[str], col_prefix: str = "") -> dict[str, str]:
     mapping: dict[str, str] = {}
     cols_lower = {c.lower(): c for c in columns}
+    if col_prefix:
+        for std_col, suffixes in (
+            ("BETA", ("BETA", "EFFECT")),
+            ("SE", ("SE",)),
+            ("P", ("P", "PVAL", "P_VALUE")),
+            ("EAF", ("A1FREQ", "EAF", "AF")),
+            ("N", ("N",)),
+        ):
+            for sfx in suffixes:
+                cand = f"{col_prefix}{sfx}"
+                if cand in columns:
+                    mapping[std_col] = cand
+                    break
+                if cand.lower() in cols_lower:
+                    mapping[std_col] = cols_lower[cand.lower()]
+                    break
     for std_col, aliases in COL_ALIASES.items():
+        if std_col in mapping:
+            continue
         for alias in aliases:
             if alias in columns:
                 mapping[std_col] = alias
@@ -257,12 +275,13 @@ def harmonize_gwas(
     info_min: float = 0.80,
     palindromic_eaf_band: tuple[float, float] = (0.42, 0.58),
     chunksize: int = 1_000_000,
+    col_prefix: str = "",
 ) -> dict:
     print(f"\n[Stage 0 QC v3.2] Loading {trait_name} ({build}) from {input_path}")
     sep = detect_delimiter(input_path)
     comp = "gzip" if is_gzip_file(input_path) else None
     header_df = pd.read_csv(input_path, sep=sep, compression=comp, nrows=5, low_memory=False)
-    colmap = resolve_columns(list(header_df.columns))
+    colmap = resolve_columns(list(header_df.columns), col_prefix=col_prefix)
 
     required = ["CHR", "BP", "A1", "A2", "P"]
     missing = [c for c in required if c not in colmap]
@@ -394,6 +413,7 @@ def main() -> None:
     parser.add_argument("--maf-min", type=float, default=0.01)
     parser.add_argument("--info-min", type=float, default=0.80)
     parser.add_argument("--chunksize", type=int, default=1_000_000)
+    parser.add_argument("--col-prefix", type=str, default="")
     args = parser.parse_args()
 
     harmonize_gwas(
@@ -405,6 +425,7 @@ def main() -> None:
         maf_min=args.maf_min,
         info_min=args.info_min,
         chunksize=args.chunksize,
+        col_prefix=args.col_prefix,
     )
 
 
