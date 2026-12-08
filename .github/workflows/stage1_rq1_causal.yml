@@ -1,0 +1,89 @@
+name: Stage 1 (RQ1) — Bidirectional Two-Sample MR, Block-Wise MVMR & Survival-Bias Check
+
+on:
+  workflow_dispatch:
+
+jobs:
+  stage1-rq1-causal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free runner disk space (~30 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup || true
+          df -h
+
+      - name: Install PLINK 1.9, rclone & R base deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rclone unzip libcurl4-openssl-dev libssl-dev libxml2-dev \
+            r-base r-cran-data.table r-cran-dplyr r-cran-devtools
+          wget -q -O /tmp/plink.zip "https://s3.amazonaws.com/plink1-assets/plink_linux_x86_64_20241022.zip"
+          sudo unzip -qo /tmp/plink.zip -d /usr/local/bin/
+          sudo chmod +x /usr/local/bin/plink
+
+      - name: Cache R genetics packages
+        uses: actions/cache@v4
+        with:
+          path: ~/R/library
+          key: r-genetics-stage05-v1-${{ runner.os }}
+
+      - name: Ensure MVMR R package is installed
+        run: |
+          mkdir -p ~/R/library
+          Rscript -e '
+            .libPaths(c("~/R/library", .libPaths()))
+            if (!requireNamespace("MVMR", quietly = TRUE))
+              remotes::install_github("WSpiller/MVMR", lib = "~/R/library", upgrade = "never")
+            stopifnot(requireNamespace("MVMR", quietly = TRUE))
+          '
+
+      - name: Configure rclone Google Drive remote
+        env:
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+        run: |
+          mkdir -p ~/.config/rclone
+          echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+
+      - name: Pull harmonized GWAS, reference panels & Stage 0.5 LDSC matrix
+        timeout-minutes: 45
+        run: |
+          mkdir -p work/clean work/ref work/power_gate work/stage1_mr
+          rclone copy "gdrive:AD_Sleep_Stage3/data/ref_panels/" work/ref/ \
+            --include "g1000_eur.*" \
+            --transfers 4 --tpslimit 4 --drive-pacer-min-sleep 100ms --timeout 2m --retries 5
+          rclone copy "gdrive:AD_Sleep_Stage3/results/00_5_power_gate/" work/power_gate/ \
+            --include "Stage0_5_LDSC_Overlap_Intercepts_*.csv" \
+            --transfers 2 --tpslimit 4 --timeout 2m --retries 5 || true
+          rclone copy "gdrive:AD_Sleep_Stage3/data/clean_gwas/" work/clean/ \
+            --include "*_clean_*.tsv.gz" \
+            --transfers 4 --checkers 8 --tpslimit 4 --drive-pacer-min-sleep 100ms \
+            --timeout 2m --contimeout 30s --retries 5 --stats 30s --stats-one-line
+
+      - name: Run Stage 1 Bidirectional MR, Block-Wise MVMR & Survival-Bias Check
+        timeout-minutes: 150
+        env:
+          R_LIBS_USER: ~/R/library
+        run: |
+          Rscript scripts/01_stage1_bidirectional_mr_mvmr.R \
+            work/clean \
+            work/ref/g1000_eur \
+            work/power_gate/Stage0_5_LDSC_Overlap_Intercepts_full.csv \
+            work/stage1_mr
+
+      - name: Push Stage 1 results to Google Drive
+        timeout-minutes: 20
+        run: |
+          rclone copy work/stage1_mr/ "gdrive:AD_Sleep_Stage3/results/01_stage1_mr/" \
+            --transfers 2 --drive-chunk-size 64M --tpslimit 2 --drive-pacer-min-sleep 200ms \
+            --timeout 2m --retries 5
+
+      - name: Upload Stage 1 GitHub Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage1_rq1_causal_results
+          path: work/stage1_mr/
+          retention-days: 30
