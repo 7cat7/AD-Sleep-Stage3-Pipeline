@@ -1,0 +1,74 @@
+name: Stage 5 (RQ3 Translation) — Targeted Brain Cell-Type sn-eQTL Coloc (Bryois 2022)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  stage5-rq3-eqtl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup || true
+
+      - name: Install rclone & R deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rclone libcurl4-openssl-dev libssl-dev libxml2-dev \
+            r-base r-cran-data.table r-cran-dplyr
+          mkdir -p ~/R/library
+          Rscript -e '
+            .libPaths(c("~/R/library", .libPaths()))
+            if (!requireNamespace("coloc", quietly = TRUE))
+              install.packages("coloc", lib = "~/R/library", repos = "https://cloud.r-project.org")
+          '
+
+      - name: Configure rclone Google Drive remote
+        env:
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+        run: |
+          mkdir -p ~/.config/rclone
+          echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+
+      - name: Pull harmonized GWAS, 1000G bim & Stage 3 validated loci
+        timeout-minutes: 35
+        run: |
+          mkdir -p work/clean work/ref work/stage3_pleiotropy work/stage5_eqtl
+          rclone copy "gdrive:AD_Sleep_Stage3/data/ref_panels/" work/ref/ \
+            --include "g1000_eur.bim" --transfers 2 --timeout 2m --retries 5
+          rclone copy "gdrive:AD_Sleep_Stage3/results/03_stage3_pleiotropy/" work/stage3_pleiotropy/ \
+            --include "Stage3_*.csv" --transfers 2 --timeout 2m --retries 5 || true
+          rclone copy "gdrive:AD_Sleep_Stage3/data/clean_gwas/" work/clean/ \
+            --include "*_clean_full.tsv.gz" \
+            --transfers 4 --checkers 8 --tpslimit 4 --drive-pacer-min-sleep 100ms \
+            --timeout 2m --retries 5 --stats 30s --stats-one-line
+
+      - name: Run Stage 5 Bryois 2022 Brain sn-eQTL Coloc & SMR
+        timeout-minutes: 120
+        env:
+          R_LIBS_USER: ~/R/library
+        run: |
+          Rscript scripts/05_stage5_brain_sneqtl_coloc.R \
+            work/clean \
+            work/ref/g1000_eur.bim \
+            work/stage3_pleiotropy/Stage3_Pairwise_Coloc_Results.csv \
+            work/stage3_pleiotropy/Stage3_LAVA_Bivariate.csv \
+            work/stage5_eqtl
+
+      - name: Push Stage 5 results to Google Drive
+        timeout-minutes: 15
+        run: |
+          rclone copy work/stage5_eqtl/ "gdrive:AD_Sleep_Stage3/results/05_stage5_eqtl/" \
+            --exclude "bryois_cache/**" \
+            --transfers 2 --tpslimit 2 --timeout 2m --retries 5
+
+      - name: Upload Stage 5 GitHub Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage5_rq3_eqtl_results
+          path: work/stage5_eqtl/*.csv
+          retention-days: 30
