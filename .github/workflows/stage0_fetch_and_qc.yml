@@ -40,7 +40,7 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 3
       matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
@@ -99,7 +99,7 @@ jobs:
 
       - name: Push harmonized files to Google Drive
         if: steps.check-drive.outputs.skip != 'true'
-        timeout-minutes: 25
+        timeout-minutes: 40
         run: |
           rclone copy work/clean/ "gdrive:AD_Sleep_Stage3/data/clean_gwas/" \
             --transfers 2 \
