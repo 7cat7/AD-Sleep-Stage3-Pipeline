@@ -354,7 +354,7 @@ run_mvmr_block <- function(block_name, exp_traits, out_trait, track = "full") {
   if (!is.null(I_mat) && all(exp_traits %in% rownames(I_mat))) {
     p_cov <- I_mat[exp_traits, exp_traits, drop = FALSE]
   }
-  gencov_list <- phenocov_mvmr(Pcov = p_cov, seBXGs = seBXG)
+  gencov_list <- phenocov_mvmr(p_cov, seBXG)
   r_in <- format_mvmr(BXGs = BXG, BYG = BYG, seBXGs = seBXG, seBYG = seBYG, RSID = snps_ok)
 
   sres <- tryCatch(strength_mvmr(r_input = r_in, gencov = gencov_list), error = function(e) NULL)
