@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -40,6 +41,14 @@ def list_http_links(url: str, retries: int = 5) -> list[str]:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 html = resp.read().decode("utf-8", errors="replace")
             return re.findall(r'href="([^"]+)"', html)
+        except urllib.error.HTTPError as err:
+            if err.code == 404:
+                raise
+            last_err = err
+            if attempt < retries:
+                wait_s = 5 * attempt
+                print(f"[WARN] list_http_links({url}) attempt {attempt}/{retries} failed: {err}; retrying in {wait_s}s")
+                time.sleep(wait_s)
         except Exception as err:
             last_err = err
             if attempt < retries:
@@ -93,6 +102,7 @@ def main() -> None:
     parser.add_argument("--url", default="")
     parser.add_argument("--build", choices=["GRCh37", "GRCh38"], default="GRCh37")
     parser.add_argument("--default-n", type=int, default=0)
+    parser.add_argument("--col-prefix", default="")
     parser.add_argument("--raw-dir", type=Path, default=Path("work/raw"))
     parser.add_argument("--clean-dir", type=Path, default=Path("work/clean"))
     args = parser.parse_args()
@@ -182,6 +192,8 @@ def main() -> None:
     ]
     if args.default_n > 0:
         qc_cmd += ["--default-n", str(args.default_n)]
+    if args.col_prefix.strip():
+        qc_cmd += ["--col-prefix", args.col_prefix.strip()]
 
     subprocess.run(qc_cmd, check=True)
     raw_path.unlink(missing_ok=True)
