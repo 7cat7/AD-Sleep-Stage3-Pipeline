@@ -145,5 +145,89 @@
     "url": "https://open.win.ox.ac.uk/ukbiobank/big40/release2/stats33k/1437.txt.gz",
     "build": "GRCh37",
     "default_n": 32114
+  },
+  {
+    "trait": "Accel_SleepFrag_Jones2019",
+    "gcst": "GCST007804",
+    "url": "",
+    "build": "GRCh37",
+    "default_n": 84810
+  },
+  {
+    "trait": "Accel_SleepEff_Jones2019",
+    "gcst": "GCST007803",
+    "url": "",
+    "build": "GRCh37",
+    "default_n": 84810
+  },
+  {
+    "trait": "Accel_SleepDur_Jones2019",
+    "gcst": "GCST007801",
+    "url": "",
+    "build": "GRCh37",
+    "default_n": 85449
+  },
+  {
+    "trait": "Accel_L5Timing_Jones2019",
+    "gcst": "GCST007805",
+    "url": "",
+    "build": "GRCh37",
+    "default_n": 85205
+  },
+  {
+    "trait": "Circadian_RA_Ferguson2018",
+    "gcst": "",
+    "url": "https://researchdata.gla.ac.uk/928/1/linear.zip",
+    "build": "GRCh37",
+    "default_n": 71500
+  },
+  {
+    "trait": "Sleep_Duration_Dashti2019",
+    "gcst": "GCST007561",
+    "url": "",
+    "build": "GRCh37",
+    "default_n": 446118
+  },
+  {
+    "trait": "Insomnia_Watanabe2022",
+    "gcst": "",
+    "url": "https://zenodo.org/api/records/24366723/files/insomnia_ukb2b_EUR_sumstats_20190311_with_chrX_mac_100.txt.gz/content",
+    "build": "GRCh37",
+    "default_n": 386988
+  },
+  {
+    "trait": "OSA_FinnGen_R12",
+    "gcst": "",
+    "url": "https://storage.googleapis.com/finngen-public-data-r12/summary_stats/release/finngen_R12_G6_SLEEPAPNO.gz",
+    "build": "GRCh38",
+    "default_n": 476853
+  },
+  {
+    "trait": "BAG_Jawinski2025_EUR",
+    "gcst": "",
+    "url": "https://zenodo.org/api/records/14826943/files/brainage2025.full.eur.gwm.gz/content",
+    "build": "GRCh37",
+    "default_n": 54890
+  },
+  {
+    "trait": "LDL_GLGC2021_EUR",
+    "gcst": "",
+    "url": "https://csg.sph.umich.edu/willer/public/glgc-lipids2021/results/ancestry_specific/LDL_INV_EUR_HRC_1KGP3_others_ALL.meta.singlevar.results.gz",
+    "build": "GRCh37",
+    "default_n": 1320016
+  },
+  {
+    "trait": "HDL_GLGC2021_EUR",
+    "gcst": "",
+    "url": "https://csg.sph.umich.edu/willer/public/glgc-lipids2021/results/ancestry_specific/HDL_INV_EUR_HRC_1KGP3_others_ALL.meta.singlevar.results.gz",
+    "build": "GRCh37",
+    "default_n": 1320016
+  },
+  {
+    "trait": "TG_GLGC2021_EUR",
+    "gcst": "",
+    "url": "https://csg.sph.umich.edu/willer/public/glgc-lipids2021/results/ancestry_specific/logTG_INV_EUR_HRC_1KGP3_others_ALL.meta.singlevar.results.gz",
+    "build": "GRCh37",
+    "default_n": 1320016
   }
 ]
