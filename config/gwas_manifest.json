@@ -151,28 +151,32 @@
     "gcst": "GCST007804",
     "url": "",
     "build": "GRCh37",
-    "default_n": 84810
+    "default_n": 84810,
+    "col_prefix": "ACC_N_SLEEP_EPISODES_RAW_"
   },
   {
     "trait": "Accel_SleepEff_Jones2019",
     "gcst": "GCST007803",
     "url": "",
     "build": "GRCh37",
-    "default_n": 84810
+    "default_n": 84810,
+    "col_prefix": "ACC_SLEEP_EFF_RAW_"
   },
   {
     "trait": "Accel_SleepDur_Jones2019",
     "gcst": "GCST007801",
     "url": "",
     "build": "GRCh37",
-    "default_n": 85449
+    "default_n": 85449,
+    "col_prefix": "ACC_SLEEP_DUR_RAW_"
   },
   {
     "trait": "Accel_L5Timing_Jones2019",
     "gcst": "GCST007805",
     "url": "",
     "build": "GRCh37",
-    "default_n": 85205
+    "default_n": 85205,
+    "col_prefix": "ACC_L5_TIME_RAW_"
   },
   {
     "trait": "Circadian_RA_Ferguson2018",
