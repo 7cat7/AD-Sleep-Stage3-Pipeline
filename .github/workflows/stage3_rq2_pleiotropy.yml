@@ -30,6 +30,8 @@ jobs:
           key: r-genetics-stage3-v1-${{ runner.os }}
 
       - name: Install LAVA and coloc R packages
+        env:
+          GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p ~/R/library
           Rscript -e '
