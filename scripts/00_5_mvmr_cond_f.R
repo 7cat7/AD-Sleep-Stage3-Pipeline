@@ -176,7 +176,7 @@ run_block_cond_f <- function(model_name, traits, track, clean_dir, bfile, I_mat)
   if (!is.null(I_mat) && all(traits %in% rownames(I_mat))) {
     p_cov <- I_mat[traits, traits, drop = FALSE]
   }
-  gencov_list <- phenocov_mvmr(Pcov = p_cov, seBXGs = seBXG)
+  gencov_list <- phenocov_mvmr(p_cov, seBXG)
 
   # Dummy outcome vector (not used by strength_mvmr, required by format_mvmr)
   r_in <- format_mvmr(
