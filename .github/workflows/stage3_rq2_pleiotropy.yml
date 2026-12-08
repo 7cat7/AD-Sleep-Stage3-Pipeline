@@ -1,0 +1,95 @@
+name: Stage 3 (RQ2 Guardrail) — LAVA Local rg, Pairwise Coloc & Leave-Locus-Out MR
+
+on:
+  workflow_dispatch:
+
+jobs:
+  stage3-rq2-pleiotropy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free runner disk space (~30 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup || true
+
+      - name: Install PLINK 1.9, rclone & R base deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rclone unzip libcurl4-openssl-dev libssl-dev libxml2-dev \
+            r-base r-cran-data.table r-cran-dplyr r-cran-devtools r-cran-matrix r-cran-rcpp
+          wget -q -O /tmp/plink.zip "https://s3.amazonaws.com/plink1-assets/plink_linux_x86_64_20241022.zip"
+          sudo unzip -qo /tmp/plink.zip -d /usr/local/bin/
+          sudo chmod +x /usr/local/bin/plink
+
+      - name: Cache R genetics packages (Stage 3: LAVA + coloc)
+        uses: actions/cache@v4
+        with:
+          path: ~/R/library
+          key: r-genetics-stage3-v1-${{ runner.os }}
+
+      - name: Install LAVA and coloc R packages
+        run: |
+          mkdir -p ~/R/library
+          Rscript -e '
+            .libPaths(c("~/R/library", .libPaths()))
+            options(Ncpus = parallel::detectCores())
+            if (!requireNamespace("coloc", quietly = TRUE))
+              install.packages("coloc", lib = "~/R/library", repos = "https://cloud.r-project.org")
+            if (!requireNamespace("LAVA", quietly = TRUE))
+              remotes::install_github("josefin-werme/LAVA", lib = "~/R/library", upgrade = "never")
+            stopifnot(requireNamespace("coloc", quietly = TRUE), requireNamespace("LAVA", quietly = TRUE))
+          '
+
+      - name: Configure rclone Google Drive remote
+        env:
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+        run: |
+          mkdir -p ~/.config/rclone
+          echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+
+      - name: Pull harmonized GWAS, reference panels, LAVA loci & LDSC matrix
+        timeout-minutes: 45
+        run: |
+          mkdir -p work/clean work/ref work/power_gate work/stage3_pleiotropy
+          curl -fSL -o work/ref/blocks_s2500_m25_f1_w200.GRCh37_hg19.locfile \
+            "https://raw.githubusercontent.com/josefin-werme/lava-partitioning/main/blocks_s2500_m25_f1_w200.GRCh37_hg19.locfile"
+          rclone copy "gdrive:AD_Sleep_Stage3/data/ref_panels/" work/ref/ \
+            --include "g1000_eur.*" --transfers 4 --tpslimit 4 --timeout 2m --retries 5
+          rclone copy "gdrive:AD_Sleep_Stage3/results/00_5_power_gate/" work/power_gate/ \
+            --include "Stage0_5_LDSC_Overlap_Intercepts_full.csv" --transfers 2 --timeout 2m --retries 5 || true
+          rclone copy "gdrive:AD_Sleep_Stage3/data/clean_gwas/" work/clean/ \
+            --include "*_clean_full.tsv.gz" \
+            --transfers 4 --checkers 8 --tpslimit 4 --drive-pacer-min-sleep 100ms \
+            --timeout 2m --contimeout 30s --retries 5 --stats 30s --stats-one-line
+
+      - name: Run Stage 3 LAVA + Coloc + Leave-Locus-Out MR
+        timeout-minutes: 180
+        env:
+          R_LIBS_USER: ~/R/library
+        run: |
+          Rscript scripts/03_stage3_pleiotropy_coloc_llo.R \
+            work/clean \
+            work/ref \
+            work/power_gate/Stage0_5_LDSC_Overlap_Intercepts_full.csv \
+            work/ref/blocks_s2500_m25_f1_w200.GRCh37_hg19.locfile \
+            work/stage3_pleiotropy
+
+      - name: Push Stage 3 results to Google Drive
+        timeout-minutes: 20
+        run: |
+          rclone copy work/stage3_pleiotropy/ "gdrive:AD_Sleep_Stage3/results/03_stage3_pleiotropy/" \
+            --exclude "lava_sumstats/**" \
+            --transfers 2 --drive-chunk-size 64M --tpslimit 2 --drive-pacer-min-sleep 200ms \
+            --timeout 2m --retries 5
+
+      - name: Upload Stage 3 GitHub Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage3_rq2_pleiotropy_results
+          path: |
+            work/stage3_pleiotropy/*.csv
+            work/stage3_pleiotropy/*.txt
+          retention-days: 30
