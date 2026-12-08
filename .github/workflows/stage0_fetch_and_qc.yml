@@ -27,7 +27,8 @@ jobs:
           items = json.loads(open("config/gwas_manifest.json").read())
           filt = "${{ github.event.inputs.trait_filter }}".strip()
           if filt and filt.upper() != "ALL":
-              items = [x for x in items if x["trait"] == filt]
+              wanted = {t.strip() for t in filt.split(",") if t.strip()}
+              items = [x for x in items if x["trait"] in wanted]
           if not items:
               raise SystemExit(f"No traits matched filter: {filt}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
