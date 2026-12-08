@@ -6,7 +6,7 @@ on:
 jobs:
   stage0-5-power-gate:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
@@ -19,33 +19,29 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq rclone unzip libcurl4-openssl-dev libssl-dev libxml2-dev \
-            r-base r-cran-data.table r-cran-dplyr r-cran-lavaan r-cran-devtools \
-            r-cran-stringr r-cran-gtools r-cran-matrix r-cran-readr r-cran-tidyr
+            r-base r-cran-data.table r-cran-dplyr r-cran-devtools
           pip install -q pandas numpy scipy tabulate
           wget -q -O /tmp/plink.zip "https://s3.amazonaws.com/plink1-assets/plink_linux_x86_64_20241022.zip"
           sudo unzip -qo /tmp/plink.zip -d /usr/local/bin/
           sudo chmod +x /usr/local/bin/plink
           plink --version | head -n 1
 
-      - name: Cache R genetics packages
+      - name: Cache MVMR R package
         uses: actions/cache@v4
         with:
           path: ~/R/library
-          key: r-genetics-stage05-v1-${{ runner.os }}
+          key: r-mvmr-v1-${{ runner.os }}
 
-      - name: Install GenomicSEM and MVMR R packages
+      - name: Install MVMR R package
         env:
           GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p ~/R/library
           Rscript -e '
             .libPaths(c("~/R/library", .libPaths()))
-            options(Ncpus = parallel::detectCores())
-            if (!requireNamespace("GenomicSEM", quietly = TRUE))
-              remotes::install_github("GenomicSEM/GenomicSEM", lib = "~/R/library", upgrade = "never")
             if (!requireNamespace("MVMR", quietly = TRUE))
               remotes::install_github("WSpiller/MVMR", lib = "~/R/library", upgrade = "never")
-            stopifnot(requireNamespace("GenomicSEM", quietly = TRUE), requireNamespace("MVMR", quietly = TRUE))
+            stopifnot(requireNamespace("MVMR", quietly = TRUE))
           '
 
       - name: Configure rclone Google Drive remote
@@ -59,7 +55,7 @@ jobs:
       - name: Pull harmonized GWAS & reference panels from Google Drive
         timeout-minutes: 45
         run: |
-          mkdir -p work/clean work/ref work/power_gate work/munged
+          mkdir -p work/clean work/ref work/power_gate
           rclone copy "gdrive:AD_Sleep_Stage3/data/ref_panels/" work/ref/ \
             --transfers 4 --checkers 8 --tpslimit 4 --drive-pacer-min-sleep 100ms \
             --timeout 2m --contimeout 30s --retries 5 --stats 30s --stats-one-line
@@ -67,25 +63,16 @@ jobs:
             --transfers 4 --checkers 8 --tpslimit 4 --drive-pacer-min-sleep 100ms \
             --timeout 2m --contimeout 30s --retries 5 --stats 30s --stats-one-line
           echo "Clean files pulled: $(ls -1 work/clean/*.tsv.gz | wc -l)"
-          df -h
 
-      - name: Stage 0.5A — PLINK IV Clumping & Initial Power Gate
-        timeout-minutes: 60
+      - name: Stage 0.5A — Dual-Track Exact Python LDSC (Univariate h2 + 33x33 Overlap & rg)
+        timeout-minutes: 30
         run: |
-          python scripts/00_5_power_iv_gate.py \
+          python scripts/00_5_run_ldsc.py \
             --clean-dir work/clean \
-            --outdir work/power_gate \
-            --plink plink \
-            --bfile work/ref/g1000_eur
+            --ref-dir work/ref \
+            --outdir work/power_gate
 
-      - name: Stage 0.5B — Dual-Track Liability-Scale GenomicSEM::ldsc
-        timeout-minutes: 90
-        env:
-          R_LIBS_USER: ~/R/library
-        run: |
-          Rscript scripts/00_5_run_ldsc.R work/clean work/ref work/power_gate work/munged
-
-      - name: Stage 0.5C — Block-Wise MVMR Sanderson-Windmeijer Conditional F
+      - name: Stage 0.5B — Block-Wise MVMR Sanderson-Windmeijer Conditional F
         timeout-minutes: 45
         env:
           R_LIBS_USER: ~/R/library
@@ -96,8 +83,8 @@ jobs:
             work/power_gate/Stage0_5_LDSC_Overlap_Intercepts_full.csv \
             work/power_gate/Stage0_5_MVMR_Conditional_F.csv
 
-      - name: Stage 0.5D — Final Merged Go/No-Go Table & MDE Power Grid
-        timeout-minutes: 30
+      - name: Stage 0.5C — PLINK IV Clumping, Final Go/No-Go Table & MDE Power Grid
+        timeout-minutes: 60
         run: |
           python scripts/00_5_power_iv_gate.py \
             --clean-dir work/clean \
