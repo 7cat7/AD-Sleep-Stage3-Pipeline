@@ -33,11 +33,16 @@ if (file.exists(ldsc_i_csv)) {
 
 # Candidate sleep/circadian exposures to evaluate across MVMR blocks
 sleep_candidates <- c(
-  "Daytime_Nap_Dashti2021",
+  "Accel_SleepFrag_Jones2019",
+  "Accel_SleepEff_Jones2019",
+  "Accel_SleepDur_Jones2019",
+  "Accel_L5Timing_Jones2019",
+  "Circadian_RA_Ferguson2018",
   "Chronotype_Jones2019",
-  "Sleep_Frag_Jones2019",
-  "Sleep_Eff_Jones2019",
-  "Circadian_RA_Ferguson2018"
+  "Daytime_Nap_Dashti2021",
+  "Sleep_Duration_Dashti2019",
+  "Insomnia_Watanabe2022",
+  "OSA_FinnGen_R12"
 )
 
 build_blocks <- function(clean_dir, track = "full") {
@@ -46,10 +51,11 @@ build_blocks <- function(clean_dir, track = "full") {
   blocks <- list()
   for (slp in intersect(sleep_candidates, avail)) {
     cand_models <- list(
-      ModelA_PsychMetab = c(slp, "MDD_PGC2025_noUKB", "BMI_Yengo2018"),
-      ModelB_Vascular   = c(slp, "SBP_Keaton2024", "WMH_BIG40"),
+      ModelA_PsychMetab   = c(slp, "MDD_PGC2025_noUKB", "BMI_Yengo2018"),
+      ModelB_Vascular     = c(slp, "SBP_Keaton2024", "WMH_BIG40"),
       ModelC_ALPS_Atrophy = c(slp, "DTI_ALPS_Mean_Huang2025", "LVV_LH_BIG40", "TBV_BrainSegNotVent_BIG40"),
-      ModelD_CPV_Atrophy  = c(slp, "CPV_LH_BIG40", "LVV_LH_BIG40", "TBV_BrainSegNotVent_BIG40")
+      ModelD_CPV_Atrophy  = c(slp, "CPV_LH_BIG40", "LVV_LH_BIG40", "TBV_BrainSegNotVent_BIG40"),
+      ModelE_Lipids       = c(slp, "LDL_GLGC2021_EUR", "HDL_GLGC2021_EUR", "TG_GLGC2021_EUR")
     )
     for (mname in names(cand_models)) {
       trs <- cand_models[[mname]]
