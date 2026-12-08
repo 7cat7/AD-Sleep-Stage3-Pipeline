@@ -9,8 +9,10 @@ from __future__ import annotations
 import argparse
 import math
 import re
+import shutil
 import subprocess
 import urllib.request
+import zipfile
 from pathlib import Path
 
 
@@ -97,12 +99,18 @@ def main() -> None:
 
     print(f"[FETCH] Trait={args.trait} | Build={build} | URL={download_url}")
     args.raw_dir.mkdir(parents=True, exist_ok=True)
-    ext = ".raw.gz" if (download_url.lower().endswith(".gz") or "figshare.com" in download_url.lower()) else ".raw.txt"
+    url_l = download_url.lower()
+    if url_l.endswith(".zip") or ".zip/" in url_l:
+        ext = ".raw.zip"
+    elif url_l.endswith(".gz") or ".gz/" in url_l or "figshare.com" in url_l:
+        ext = ".raw.gz"
+    else:
+        ext = ".raw.txt"
     raw_name = f"{args.trait}{ext}"
     raw_path = args.raw_dir / raw_name
 
-    # Academic servers like Oxford BIG40 reject 16-connection aria2c bursts (HTTP 429/503, exit 22)
-    if "open.win.ox.ac.uk" in download_url.lower() or "open.oxcin.ox.ac.uk" in download_url.lower():
+    # Academic servers like Oxford BIG40 / Glasgow Enlighten reject 16-connection aria2c bursts
+    if any(h in url_l for h in ("open.win.ox.ac.uk", "open.oxcin.ox.ac.uk", "researchdata.gla.ac.uk")):
         dl_cmd = [
             "curl", "-fSL", "--retry", "15", "--retry-delay", "10", "--retry-all-errors",
             "-C", "-", "-o", str(raw_path), download_url,
@@ -118,9 +126,28 @@ def main() -> None:
     if not raw_path.exists() or raw_path.stat().st_size < 1_000_000:
         raise RuntimeError(f"Downloaded file too small or missing: {raw_path}")
 
+    qc_input_path = raw_path
+    unzip_dir = None
+    if zipfile.is_zipfile(raw_path):
+        unzip_dir = args.raw_dir / f"{args.trait}_unzipped"
+        unzip_dir.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(raw_path, "r") as zf:
+            members = [
+                m for m in zf.infolist()
+                if not m.is_dir()
+                and not m.filename.startswith("__MACOSX")
+                and "readme" not in m.filename.lower()
+            ]
+            if not members:
+                raise RuntimeError(f"No data files found inside zip archive: {raw_path}")
+            target = max(members, key=lambda m: m.file_size)
+            extracted = Path(zf.extract(target, path=unzip_dir))
+            print(f"[UNZIP] Extracted {target.filename} ({target.file_size / 1e6:.1f} MB) -> {extracted}")
+            qc_input_path = extracted
+
     qc_cmd = [
         "python", "scripts/00_qc_harmonize_sumstats.py",
-        "--input", str(raw_path),
+        "--input", str(qc_input_path),
         "--outdir", str(args.clean_dir),
         "--trait", args.trait,
         "--build", build,
@@ -130,6 +157,8 @@ def main() -> None:
 
     subprocess.run(qc_cmd, check=True)
     raw_path.unlink(missing_ok=True)
+    if unzip_dir is not None and unzip_dir.exists():
+        shutil.rmtree(unzip_dir, ignore_errors=True)
     print(f"[DONE] Harmonized {args.trait} -> {args.clean_dir}")
 
 
