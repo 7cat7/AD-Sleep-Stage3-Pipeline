@@ -7,10 +7,12 @@ or direct URL) using aria2c 16x resumable download, then run Stage 0 QC.
 from __future__ import annotations
 
 import argparse
+import gzip
 import math
 import re
 import shutil
 import subprocess
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -30,11 +32,21 @@ def ebi_gcst_dir_url(gcst: str) -> str:
     return f"https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST{low_s}-GCST{high_s}/{gcst}/"
 
 
-def list_http_links(url: str) -> list[str]:
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        html = resp.read().decode("utf-8", errors="replace")
-    return re.findall(r'href="([^"]+)"', html)
+def list_http_links(url: str, retries: int = 5) -> list[str]:
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                html = resp.read().decode("utf-8", errors="replace")
+            return re.findall(r'href="([^"]+)"', html)
+        except Exception as err:
+            last_err = err
+            if attempt < retries:
+                wait_s = 5 * attempt
+                print(f"[WARN] list_http_links({url}) attempt {attempt}/{retries} failed: {err}; retrying in {wait_s}s")
+                time.sleep(wait_s)
+    raise RuntimeError(f"Failed to list {url} after {retries} attempts: {last_err}") from last_err
 
 
 def resolve_ebi_sumstats_url(gcst: str) -> str:
@@ -49,7 +61,7 @@ def resolve_ebi_sumstats_url(gcst: str) -> str:
     except Exception:
         pass
 
-    # 2. Fallback to root directory summary stats file (.tsv.gz, .txt.gz, .gz, .txt, .tsv)
+    # 2. Fallback to root directory summary stats file (.tsv.gz, .txt.gz, .gz, .zip, .txt, .tsv)
     root_links = list_http_links(base_url)
     candidates = [
         lk for lk in root_links
@@ -57,6 +69,7 @@ def resolve_ebi_sumstats_url(gcst: str) -> str:
             lk.endswith(".tsv.gz")
             or lk.endswith(".txt.gz")
             or lk.endswith(".gz")
+            or lk.endswith(".zip")
             or lk.endswith(".txt")
             or lk.endswith(".tsv")
         )
@@ -128,10 +141,25 @@ def main() -> None:
 
     qc_input_path = raw_path
     unzip_dir = None
-    if zipfile.is_zipfile(raw_path):
+    gunzipped_zip = None
+
+    # Handle double-compressed .zip.gz (e.g., EBI Jones 2019 accelerometer GWAS)
+    with open(raw_path, "rb") as fh:
+        magic = fh.read(2)
+    if magic == b"\x1f\x8b":
+        with gzip.open(raw_path, "rb") as gzf:
+            inner_magic = gzf.read(4)
+        if inner_magic == b"PK\x03\x04":
+            gunzipped_zip = args.raw_dir / f"{args.trait}.inner.zip"
+            print(f"[GUNZIP] Detected double-compressed .zip.gz -> extracting inner zip to {gunzipped_zip}")
+            with gzip.open(raw_path, "rb") as src, open(gunzipped_zip, "wb") as dst:
+                shutil.copyfileobj(src, dst, length=8 * 1024 * 1024)
+            qc_input_path = gunzipped_zip
+
+    if zipfile.is_zipfile(qc_input_path):
         unzip_dir = args.raw_dir / f"{args.trait}_unzipped"
         unzip_dir.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(raw_path, "r") as zf:
+        with zipfile.ZipFile(qc_input_path, "r") as zf:
             members = [
                 m for m in zf.infolist()
                 if not m.is_dir()
@@ -139,7 +167,7 @@ def main() -> None:
                 and "readme" not in m.filename.lower()
             ]
             if not members:
-                raise RuntimeError(f"No data files found inside zip archive: {raw_path}")
+                raise RuntimeError(f"No data files found inside zip archive: {qc_input_path}")
             target = max(members, key=lambda m: m.file_size)
             extracted = Path(zf.extract(target, path=unzip_dir))
             print(f"[UNZIP] Extracted {target.filename} ({target.file_size / 1e6:.1f} MB) -> {extracted}")
@@ -157,6 +185,8 @@ def main() -> None:
 
     subprocess.run(qc_cmd, check=True)
     raw_path.unlink(missing_ok=True)
+    if gunzipped_zip is not None:
+        gunzipped_zip.unlink(missing_ok=True)
     if unzip_dir is not None and unzip_dir.exists():
         shutil.rmtree(unzip_dir, ignore_errors=True)
     print(f"[DONE] Harmonized {args.trait} -> {args.clean_dir}")
