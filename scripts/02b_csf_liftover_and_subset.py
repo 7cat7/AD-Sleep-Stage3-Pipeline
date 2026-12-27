@@ -60,7 +60,7 @@ def liftover_trait(trait, clean_dir, pos_map, liftover_bin, chain_path):
             parts = line.rstrip("\n").split("\t")
             if len(parts) < len(header):
                 continue
-            ch = parts[i_chr].replace("chr", "").replace("CHR", "")
+            ch = parts[i_chr].strip().replace("chr", "").replace("CHR", ""); ch = str(int(float(ch))) if ch.replace(".", "", 1).isdigit() else ch
             try:
                 bp = int(float(parts[i_bp]))
             except ValueError:
