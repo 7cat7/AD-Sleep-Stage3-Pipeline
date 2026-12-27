@@ -87,10 +87,11 @@ jobs:
         timeout-minutes: 280
         env:
           R_LIBS_USER: ~/R/library
-          OMP_NUM_THREADS: "1"
-          OPENBLAS_NUM_THREADS: "1"
-          MKL_NUM_THREADS: "1"
         run: |
+          # Pre-subset 1000G EUR to HapMap3 (~1.2M SNPs -> ~145 MB .bed) so LAVA runs ~8x faster with <3 GB RAM
+          awk 'NR>1 {print $1}' work/ref/w_hm3.snplist > work/ref/hm3_ids.txt
+          plink --bfile work/ref/g1000_eur --extract work/ref/hm3_ids.txt --make-bed --out work/ref/g1000_eur_hm3
+          ls -lh work/ref/g1000_eur_hm3.*
           Rscript scripts/03_stage3_pleiotropy_coloc_llo.R \
             work/clean \
             work/ref \
