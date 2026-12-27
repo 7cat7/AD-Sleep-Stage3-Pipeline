@@ -57,7 +57,7 @@ jobs:
         run: |
           mkdir -p work/clean work/ref work/power_gate work/stage3_pleiotropy
           curl -fSL --retry 10 --retry-delay 5 -o work/ref/blocks_s2500_m25_f1_w200.GRCh37_hg19.locfile \
-            "https://raw.githubusercontent.com/josefin-werme/lava-partitioning/main/blocks_s2500_m25_f1_w200.GRCh37_hg19.locfile"
+            "https://raw.githubusercontent.com/josefin-werme/LAVA/main/support_data/blocks_s2500_m25_f1_w200.GRCh37_hg19.locfile"
           rclone_retry() {
             for i in 1 2 3 4 5 6; do
               if rclone copy "$1" "$2" \
