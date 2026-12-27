@@ -22,6 +22,8 @@ out_dir    <- if (length(args) >= 5) args[5] else "work/stage3_pleiotropy"
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 bfile <- file.path(ref_dir, "g1000_eur")
 
+# 10 verified traits with >1.1M HM3 rsIDs each (CSF_ptau_Jansen2022 excluded here because its
+# EBI harmonised file has GRCh38 coords & rsid_frac=0, which would collapse LAVA's 11-way SNP intersection)
 lava_traits <- c(
   "Accel_SleepFrag_Jones2019",
   "Chronotype_Jones2019",
@@ -32,8 +34,7 @@ lava_traits <- c(
   "CPV_LH_BIG40",
   "AD_IGAP_Kunkle2019",
   "AD_FinnGen_R12",
-  "AD_Bellenguez2022",
-  "CSF_ptau_Jansen2022"
+  "AD_Bellenguez2022"
 )
 
 # Load HapMap3 SNP list + 1000G EUR bim restricted to HM3 (~1.1M SNPs -> <60 MB RAM!)
@@ -62,15 +63,19 @@ for (tr in lava_traits) {
   dt <- fread(fp, select = c("SNP", "CHR", "BP", "A1", "A2", "Z", "P", "N"))
   dt <- dt[is.finite(Z) & is.finite(N) & N > 0]
   rs_frac <- mean(grepl("^rs", head(dt$SNP, 5000)))
-  if (is.finite(rs_frac) && rs_frac >= 0.50) {
-    dt <- dt[SNP %chin% bim$SNP]
-    m <- dt[, .(SNP, A1, A2, N, Z, P)]
-  } else {
-    m <- merge(dt[, .(CHR, BP, A1, A2, N, Z, P)], bim_bp[, .(CHR = CHR37, BP = BP37, SNP)], by = c("CHR", "BP"))
-    m <- m[!duplicated(SNP), .(SNP, A1, A2, N, Z, P)]
+  if (!is.finite(rs_frac) || rs_frac < 0.50) {
+    message(sprintf("[Stage 3] SKIPPING %s: rsid_frac=%.3f (<0.50; unsafe for coordinate join without liftover)", tr, rs_frac))
+    rm(dt); gc(FALSE); next
+  }
+  dt <- dt[SNP %chin% bim$SNP]
+  m <- dt[, .(SNP, A1, A2, N, Z, P)]
+  if (nrow(m) < 500000) {
+    message(sprintf("[Stage 3] SKIPPING %s: only %d HM3 SNPs matched (<500k)", tr, nrow(m)))
+    rm(dt, m); gc(FALSE); next
   }
   out_ss <- file.path(lava_ss_dir, paste0(tr, ".lava.tsv.gz"))
   fwrite(m, out_ss, sep = "\t")
+  message(sprintf("  [LAVA prep] %s: %d HM3 SNPs retained", tr, nrow(m)))
   avail_traits <- c(avail_traits, tr)
   ss_paths <- c(ss_paths, out_ss)
   rm(dt, m); gc(FALSE)
@@ -124,6 +129,9 @@ input <- process.input(
   ref.prefix = bfile,
   phenos = avail_traits
 )
+n_common <- length(input$snps)
+message(sprintf("[Stage 3A] LAVA::process.input aligned %d common SNPs across %d traits.", n_common, length(avail_traits)))
+if (n_common < 500000) stop(sprintf("FATAL: Only %d common SNPs in LAVA intersection (expected >= 500,000)!", n_common))
 
 n_loci <- nrow(loci)
 univ_p_thresh <- 0.05 / n_loci
