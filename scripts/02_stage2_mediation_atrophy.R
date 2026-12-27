@@ -49,20 +49,40 @@ if (file.exists(ldsc_i_csv)) {
   I_mat[I_mat > 1] <- 1.0; I_mat[I_mat < -1] <- -1.0
 }
 
-gwas_cache <- new.env(parent = emptyenv())
-load_gwas <- function(trait, track = "full") {
-  key <- paste0(trait, "__", track)
-  if (exists(key, envir = gwas_cache)) return(get(key, envir = gwas_cache))
-  fp <- file.path(clean_dir, paste0(trait, "_clean_", track, ".tsv.gz"))
-  if (!file.exists(fp)) return(NULL)
-  dt <- fread(fp, select = c("SNP", "A1", "A2", "BETA", "SE", "Z", "P", "N"))
-  dt <- dt[grepl("^rs", SNP) & is.finite(BETA) & is.finite(SE) & SE > 0 & is.finite(P)]
-  setkey(dt, SNP)
-  assign(key, dt, envir = gwas_cache)
-  dt
+gwas_store <- list()
+clump_cache <- new.env(parent = emptyenv())
+all_s2_traits <- unique(c(
+  sleep_traits, mediators, ad_outcomes,
+  "SBP_Keaton2024", "WMH_BIG40", "LVV_LH_BIG40", "TBV_BrainSegNotVent_BIG40"
+))
+
+preload_track <- function(track) {
+  message(sprintf("[Stage 2] Pre-indexing candidate SNP universe (P < 5e-6) for track=%s...", track))
+  cand_snps <- character(0); avail <- character(0)
+  for (tr in all_s2_traits) {
+    fp <- file.path(clean_dir, paste0(tr, "_clean_", track, ".tsv.gz"))
+    if (!file.exists(fp)) next
+    avail <- c(avail, tr)
+    dt <- fread(fp, select = c("SNP", "P"))
+    cand_snps <- unique(c(cand_snps, dt[grepl("^rs", SNP) & is.finite(P) & P < 5e-6]$SNP))
+    rm(dt); gc(FALSE)
+  }
+  message(sprintf("[Stage 2] Track=%s candidate universe: %d rsIDs across %d traits.", track, length(cand_snps), length(avail)))
+  store <- list()
+  for (tr in avail) {
+    fp <- file.path(clean_dir, paste0(tr, "_clean_", track, ".tsv.gz"))
+    dt <- fread(fp, select = c("SNP", "A1", "A2", "BETA", "SE", "Z", "P", "N"))
+    dt <- dt[SNP %chin% cand_snps & is.finite(BETA) & is.finite(SE) & SE > 0 & is.finite(P)]
+    setkey(dt, SNP)
+    store[[tr]] <- dt
+  }
+  gc(FALSE)
+  store
 }
 
-clump_cache <- new.env(parent = emptyenv())
+load_gwas <- function(trait, track = "full") {
+  gwas_store[[trait]]
+}
 clump_trait <- function(trait, track = "full", p_thresh = 5e-8) {
   key <- paste0(trait, "__", track, "__", p_thresh)
   if (exists(key, envir = clump_cache)) return(get(key, envir = clump_cache))
@@ -168,54 +188,6 @@ run_mr_pair <- function(exp_trait, out_trait, track = "full", p_thresh = 5e-8, s
   )
 }
 
-message("=== Stage 2A & 2B: Bidirectional Step A (Sleep <-> MRI) & Step B (MRI <-> AD/Core1) ===")
-s2_rows <- list(); idx <- 1L
-for (track in c("full", "noAPOE")) {
-  # Step A Forward: Sleep -> Mediator
-  for (slp in sleep_traits) {
-    pt_list <- if (length(clump_trait(slp, track, 5e-8)) < 3) c(5e-8, 5e-6) else c(5e-8)
-    for (med in mediators) {
-      for (pt in pt_list) {
-        r <- run_mr_pair(slp, med, track, pt, "StepA_Forward")
-        if (!is.null(r)) { s2_rows[[idx]] <- r; idx <- idx + 1L }
-      }
-    }
-  }
-  # Step A Reverse: Mediator -> Sleep
-  for (med in mediators) {
-    pt_list <- if (length(clump_trait(med, track, 5e-8)) < 3) c(5e-8, 5e-6) else c(5e-8)
-    for (slp in sleep_traits) {
-      for (pt in pt_list) {
-        r <- run_mr_pair(med, slp, track, pt, "StepA_Reverse")
-        if (!is.null(r)) { s2_rows[[idx]] <- r; idx <- idx + 1L }
-      }
-    }
-  }
-  # Step B Forward: Mediator -> AD/Core1
-  for (med in mediators) {
-    pt_list <- if (length(clump_trait(med, track, 5e-8)) < 3) c(5e-8, 5e-6) else c(5e-8)
-    for (out in ad_outcomes) {
-      for (pt in pt_list) {
-        r <- run_mr_pair(med, out, track, pt, "StepB_Forward")
-        if (!is.null(r)) { s2_rows[[idx]] <- r; idx <- idx + 1L }
-      }
-    }
-  }
-  # Step B Reverse: AD/Core1 -> Mediator
-  for (out in ad_outcomes) {
-    for (med in mediators) {
-      r <- run_mr_pair(out, med, track, 5e-8, "StepB_Reverse")
-      if (!is.null(r)) { s2_rows[[idx]] <- r; idx <- idx + 1L }
-    }
-  }
-}
-
-s2_mr <- rbindlist(s2_rows, fill = TRUE)
-s2_mr[, ivw_fdr := p.adjust(ivw_p, method = "BH"), by = .(step, track, p_thresh)]
-fwrite(s2_mr, file.path(out_dir, "Stage2_StepAB_Bidirectional_MR.csv"))
-message(sprintf("[Stage 2A/B] Saved %d MR rows.", nrow(s2_mr)))
-
-message("=== Stage 2C: Block-Wise MVMR Confounder & True Brain Atrophy Control ===")
 run_med_mvmr <- function(block_name, exp_traits, out_trait, track = "full") {
   dts <- lapply(exp_traits, function(tr) load_gwas(tr, track))
   out_dt <- load_gwas(out_trait, track)
@@ -264,9 +236,9 @@ run_med_mvmr <- function(block_name, exp_traits, out_trait, track = "full") {
   if (!is.null(I_mat) && all(exp_traits %in% rownames(I_mat))) p_cov <- I_mat[exp_traits, exp_traits, drop = FALSE]
   gencov_list <- phenocov_mvmr(p_cov, seBXG)
   r_in <- format_mvmr(BXGs = BXG, BYG = BYG, seBXGs = seBXG, seBYG = seBYG, RSID = snps_ok)
-  sres <- tryCatch(strength_mvmr(r_input = r_in, gencov = gencov_list), error = function(e) NULL)
-  pres <- tryCatch(pleiotropy_mvmr(r_input = r_in, gencov = gencov_list), error = function(e) NULL)
-  ires <- tryCatch(ivw_mvmr(r_input = r_in, gencov = gencov_list), error = function(e) NULL)
+  sres <- tryCatch(suppressMessages(strength_mvmr(r_input = r_in, gencov = gencov_list)), error = function(e) NULL)
+  pres <- tryCatch(suppressMessages(pleiotropy_mvmr(r_input = r_in, gencov = gencov_list)), error = function(e) NULL)
+  ires <- tryCatch(suppressMessages(ivw_mvmr(r_input = r_in, gencov = gencov_list)), error = function(e) NULL)
   if (is.null(ires)) return(NULL)
 
   data.table(
@@ -279,8 +251,44 @@ run_med_mvmr <- function(block_name, exp_traits, out_trait, track = "full") {
   )
 }
 
+message("=== Stage 2A, 2B & 2C: Bidirectional Step A/B & Mediator Atrophy MVMR (per track, low RAM) ===")
+s2_rows <- list(); idx <- 1L
 mvmr_rows <- list(); midx <- 1L
 for (track in c("full", "noAPOE")) {
+  gwas_store <<- preload_track(track)
+  for (slp in sleep_traits) {
+    pt_list <- if (length(clump_trait(slp, track, 5e-8)) < 3) c(5e-8, 5e-6) else c(5e-8)
+    for (med in mediators) {
+      for (pt in pt_list) {
+        r <- run_mr_pair(slp, med, track, pt, "StepA_Forward")
+        if (!is.null(r)) { s2_rows[[idx]] <- r; idx <- idx + 1L }
+      }
+    }
+  }
+  for (med in mediators) {
+    pt_list <- if (length(clump_trait(med, track, 5e-8)) < 3) c(5e-8, 5e-6) else c(5e-8)
+    for (slp in sleep_traits) {
+      for (pt in pt_list) {
+        r <- run_mr_pair(med, slp, track, pt, "StepA_Reverse")
+        if (!is.null(r)) { s2_rows[[idx]] <- r; idx <- idx + 1L }
+      }
+    }
+  }
+  for (med in mediators) {
+    pt_list <- if (length(clump_trait(med, track, 5e-8)) < 3) c(5e-8, 5e-6) else c(5e-8)
+    for (out in ad_outcomes) {
+      for (pt in pt_list) {
+        r <- run_mr_pair(med, out, track, pt, "StepB_Forward")
+        if (!is.null(r)) { s2_rows[[idx]] <- r; idx <- idx + 1L }
+      }
+    }
+  }
+  for (out in ad_outcomes) {
+    for (med in mediators) {
+      r <- run_mr_pair(out, med, track, 5e-8, "StepB_Reverse")
+      if (!is.null(r)) { s2_rows[[idx]] <- r; idx <- idx + 1L }
+    }
+  }
   for (med in setdiff(mediators, "BAG_Jawinski2025_EUR")) {
     blocks <- list(
       MedBlock_Vascular = c(med, "SBP_Keaton2024", "WMH_BIG40"),
@@ -294,7 +302,14 @@ for (track in c("full", "noAPOE")) {
       }
     }
   }
+  gwas_store <<- list(); gc(FALSE)
 }
+
+s2_mr <- rbindlist(s2_rows, fill = TRUE)
+s2_mr[, ivw_fdr := p.adjust(ivw_p, method = "BH"), by = .(step, track, p_thresh)]
+fwrite(s2_mr, file.path(out_dir, "Stage2_StepAB_Bidirectional_MR.csv"))
+message(sprintf("[Stage 2A/B] Saved %d MR rows.", nrow(s2_mr)))
+
 med_mvmr <- rbindlist(mvmr_rows, fill = TRUE)
 fwrite(med_mvmr, file.path(out_dir, "Stage2_Mediator_Atrophy_MVMR.csv"))
 message(sprintf("[Stage 2C] Saved %d mediator MVMR rows.", nrow(med_mvmr)))
