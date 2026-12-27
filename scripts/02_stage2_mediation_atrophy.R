@@ -56,6 +56,20 @@ all_s2_traits <- unique(c(
   "SBP_Keaton2024", "WMH_BIG40", "LVV_LH_BIG40", "TBV_BrainSegNotVent_BIG40"
 ))
 
+bim_map <- fread(paste0(bfile, ".bim"), select = c(1, 2, 4), col.names = c("CHR", "BIM_RSID", "BP"))
+bim_map <- bim_map[!duplicated(bim_map[, .(CHR, BP)])]
+setkey(bim_map, CHR, BP)
+
+map_rsids_if_needed <- function(dt) {
+  rs_frac <- mean(grepl("^rs", head(dt$SNP, 5000)))
+  if (is.finite(rs_frac) && rs_frac >= 0.50) return(dt)
+  if (!all(c("CHR", "BP") %in% names(dt))) return(dt)
+  m <- merge(dt, bim_map, by = c("CHR", "BP"))
+  m[, SNP := BIM_RSID]
+  m[, BIM_RSID := NULL]
+  m[!duplicated(SNP)]
+}
+
 preload_track <- function(track) {
   message(sprintf("[Stage 2] Pre-indexing candidate SNP universe (P < 5e-6) for track=%s...", track))
   cand_snps <- character(0); avail <- character(0)
@@ -63,7 +77,8 @@ preload_track <- function(track) {
     fp <- file.path(clean_dir, paste0(tr, "_clean_", track, ".tsv.gz"))
     if (!file.exists(fp)) next
     avail <- c(avail, tr)
-    dt <- fread(fp, select = c("SNP", "P"))
+    dt <- fread(fp, select = c("SNP", "CHR", "BP", "P"))
+    dt <- map_rsids_if_needed(dt)
     cand_snps <- unique(c(cand_snps, dt[grepl("^rs", SNP) & is.finite(P) & P < 5e-6]$SNP))
     rm(dt); gc(FALSE)
   }
@@ -71,7 +86,8 @@ preload_track <- function(track) {
   store <- list()
   for (tr in avail) {
     fp <- file.path(clean_dir, paste0(tr, "_clean_", track, ".tsv.gz"))
-    dt <- fread(fp, select = c("SNP", "A1", "A2", "BETA", "SE", "Z", "P", "N"))
+    dt <- fread(fp, select = c("SNP", "CHR", "BP", "A1", "A2", "BETA", "SE", "Z", "P", "N"))
+    dt <- map_rsids_if_needed(dt)
     dt <- dt[SNP %chin% cand_snps & is.finite(BETA) & is.finite(SE) & SE > 0 & is.finite(P)]
     setkey(dt, SNP)
     store[[tr]] <- dt
