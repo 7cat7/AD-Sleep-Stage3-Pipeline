@@ -53,9 +53,28 @@ jobs:
             return 1
           }
           rclone_retry "gdrive:" work/ref/ "1hrKU4Cxn-hu1EF3fM91Zn_gIh-4V0XaX" "--include g1000_eur.bim"
-          rclone copy "gdrive:AD_Sleep_Stage3/results/03_stage3_pleiotropy/" work/stage3_pleiotropy/ \
-            --include "Stage3_*.csv" --transfers 2 --low-level-retries 15 --retries 10 --retries-sleep 15s --timeout 2m || true
-          rclone_retry "gdrive:" work/clean/ "1dlTgFpsbKSsuYRece4DGnkYNnYHC_bgV" "--include *_clean_full.tsv.gz"
+          rclone_retry "gdrive:results/03_stage3_pleiotropy/" work/stage3_pleiotropy/ "197Wdl8qT5zgh9YibH-aR5RLI4N7kMv8s" "--include Stage3_*.csv"
+          ls -lh work/stage3_pleiotropy/
+
+          # Download only the traits needed by Stage 3 (10 core LAVA traits + fallback) to stay fast & avoid Drive 403
+          INCLUDE_FLAGS=""
+          for tr in \
+            Accel_SleepFrag_Jones2019 \
+            Chronotype_Jones2019 \
+            Daytime_Nap_Dashti2021 \
+            Insomnia_Watanabe2022 \
+            DTI_ALPS_Mean_Huang2025 \
+            PVS_WM_Duperron2023 \
+            CPV_LH_BIG40 \
+            AD_IGAP_Kunkle2019 \
+            AD_FinnGen_R12 \
+            AD_Bellenguez2022 \
+            Accel_SleepDur_Jones2019 \
+            OSA_FinnGen_R12; do
+            INCLUDE_FLAGS="$INCLUDE_FLAGS --include ${tr}_clean_full.tsv.gz"
+          done
+          rclone_retry "gdrive:" work/clean/ "1dlTgFpsbKSsuYRece4DGnkYNnYHC_bgV" "$INCLUDE_FLAGS"
+          ls -lh work/clean/
 
       - name: Run Stage 5 Bryois 2022 Brain sn-eQTL Coloc & SMR
         timeout-minutes: 120
@@ -72,9 +91,17 @@ jobs:
       - name: Push Stage 5 results to Google Drive
         timeout-minutes: 15
         run: |
-          rclone copy work/stage5_eqtl/ "gdrive:AD_Sleep_Stage3/results/05_stage5_eqtl/" \
-            --exclude "bryois_cache/**" \
-            --transfers 2 --tpslimit 2 --timeout 2m --retries 5
+          for i in 1 2 3 4 5; do
+            if rclone copy work/stage5_eqtl/ "gdrive:results/05_stage5_eqtl/" \
+              --drive-root-folder-id "197Wdl8qT5zgh9YibH-aR5RLI4N7kMv8s" \
+              --exclude "bryois_cache/**" \
+              --transfers 2 --tpslimit 2 --drive-pacer-min-sleep 200ms \
+              --low-level-retries 15 --retries 10 --timeout 2m; then
+              exit 0
+            fi
+            sleep 25
+          done
+          exit 1
 
       - name: Upload Stage 5 GitHub Actions Artifact
         uses: actions/upload-artifact@v4
