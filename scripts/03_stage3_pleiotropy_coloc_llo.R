@@ -95,7 +95,7 @@ info_df <- data.frame(
   stringsAsFactors = FALSE
 )
 info_file <- file.path(out_dir, "lava_input_info.txt")
-fwrite(info_df, info_file, sep = "\t")
+write.table(info_df, info_file, row.names = FALSE, quote = FALSE, sep = "\t")
 
 overlap_file <- NULL
 if (file.exists(ldsc_i_csv)) {
