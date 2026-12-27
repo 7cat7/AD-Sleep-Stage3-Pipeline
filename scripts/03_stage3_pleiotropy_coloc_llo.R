@@ -135,25 +135,51 @@ if (n_common < 500000) stop(sprintf("FATAL: Only %d common SNPs in LAVA intersec
 
 n_loci <- nrow(loci)
 univ_p_thresh <- 0.05 / n_loci
-univ_list <- list(); bivar_list <- list()
-u_idx <- 1L; b_idx <- 1L
 
-for (i in seq_len(n_loci)) {
-  if (i %% 250 == 0) message(sprintf("  LAVA progress: %d / %d blocks (bivar hits=%d)", i, n_loci, b_idx - 1L))
-  locus <- tryCatch(process.locus(loci[i, ], input), error = function(e) NULL)
-  if (is.null(locus)) next
+# Parallelize across CPU cores safely (disable nested OpenMP/BLAS/DT threads before fork)
+data.table::setDTthreads(1L)
+Sys.setenv(OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1", MKL_NUM_THREADS = "1")
+n_cores <- max(1L, min(4L, parallel::detectCores(logical = TRUE)))
+message(sprintf("[Stage 3A] Scanning %d loci across %d forked worker(s)...", n_loci, n_cores))
+
+run_one_locus <- function(i) {
+  locus <- tryCatch(
+    suppressMessages(suppressWarnings(process.locus(loci[i, ], input))),
+    error = function(e) NULL
+  )
+  if (is.null(locus)) return(NULL)
   loc_info <- data.frame(
     locus = locus$id, chr = locus$chr, start = locus$start, stop = locus$stop,
     n.snps = locus$n.snps, n.pcs = locus$K
   )
-  ub <- tryCatch(run.univ.bivar(locus, univ.thresh = univ_p_thresh), error = function(e) NULL)
-  if (is.null(ub)) next
-  if (!is.null(ub$univ) && nrow(ub$univ) > 0) {
-    univ_list[[u_idx]] <- cbind(loc_info, ub$univ); u_idx <- u_idx + 1L
+  ub <- tryCatch(
+    suppressMessages(suppressWarnings(run.univ.bivar(locus, univ.thresh = univ_p_thresh))),
+    error = function(e) NULL
+  )
+  if (is.null(ub)) return(NULL)
+  list(
+    univ  = if (!is.null(ub$univ)  && nrow(ub$univ)  > 0) cbind(loc_info, ub$univ)  else NULL,
+    bivar = if (!is.null(ub$bivar) && nrow(ub$bivar) > 0) cbind(loc_info, ub$bivar) else NULL
+  )
+}
+
+univ_list <- list(); bivar_list <- list()
+u_idx <- 1L; b_idx <- 1L
+chunk_size <- 250L
+for (s in seq(1L, n_loci, by = chunk_size)) {
+  e <- min(n_loci, s + chunk_size - 1L)
+  idx_chunk <- seq.int(s, e)
+  res_chunk <- if (n_cores > 1L) {
+    parallel::mclapply(idx_chunk, run_one_locus, mc.cores = n_cores, mc.preschedule = TRUE)
+  } else {
+    lapply(idx_chunk, run_one_locus)
   }
-  if (!is.null(ub$bivar) && nrow(ub$bivar) > 0) {
-    bivar_list[[b_idx]] <- cbind(loc_info, ub$bivar); b_idx <- b_idx + 1L
+  for (item in res_chunk) {
+    if (is.null(item) || inherits(item, "try-error")) next
+    if (!is.null(item$univ))  { univ_list[[u_idx]]  <- item$univ;  u_idx <- u_idx + 1L }
+    if (!is.null(item$bivar)) { bivar_list[[b_idx]] <- item$bivar; b_idx <- b_idx + 1L }
   }
+  message(sprintf("  LAVA progress: %d / %d blocks (univ=%d, bivar=%d)", e, n_loci, u_idx - 1L, b_idx - 1L))
 }
 
 # Free LAVA input object immediately before Stage 3B/3C
