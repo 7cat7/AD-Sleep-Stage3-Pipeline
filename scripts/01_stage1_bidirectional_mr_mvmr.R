@@ -57,22 +57,45 @@ if (file.exists(ldsc_i_csv)) {
   I_mat[I_mat < -1] <- -1.0
 }
 
-# Helper: load minimal columns for a trait
-gwas_cache <- new.env(parent = emptyenv())
-load_gwas <- function(trait, track = "full") {
-  key <- paste0(trait, "__", track)
-  if (exists(key, envir = gwas_cache)) return(get(key, envir = gwas_cache))
-  fp <- file.path(clean_dir, paste0(trait, "_clean_", track, ".tsv.gz"))
-  if (!file.exists(fp)) return(NULL)
-  dt <- fread(fp, select = c("SNP", "A1", "A2", "BETA", "SE", "Z", "P", "N"))
-  dt <- dt[grepl("^rs", SNP) & is.finite(BETA) & is.finite(SE) & SE > 0 & is.finite(P)]
-  setkey(dt, SNP)
-  assign(key, dt, envir = gwas_cache)
-  dt
+# Low-memory 2-pass candidate-SNP cache per track (<1.5 GB RAM instead of >16 GB full tables)
+gwas_store <- list()
+clump_cache <- new.env(parent = emptyenv())
+
+all_s1_traits <- unique(c(
+  sleep_traits, ad_outcomes, survival_trait,
+  "MDD_PGC2025_noUKB", "BMI_Yengo2018", "SBP_Keaton2024", "WMH_BIG40",
+  "LDL_GLGC2021_EUR", "HDL_GLGC2021_EUR", "TG_GLGC2021_EUR"
+))
+
+preload_track <- function(track) {
+  message(sprintf("[Stage 1] Pre-indexing candidate SNP universe (P < 5e-6) for track=%s...", track))
+  cand_snps <- character(0)
+  avail <- character(0)
+  for (tr in all_s1_traits) {
+    fp <- file.path(clean_dir, paste0(tr, "_clean_", track, ".tsv.gz"))
+    if (!file.exists(fp)) next
+    avail <- c(avail, tr)
+    dt <- fread(fp, select = c("SNP", "P"))
+    hits <- dt[grepl("^rs", SNP) & is.finite(P) & P < 5e-6]$SNP
+    cand_snps <- unique(c(cand_snps, hits))
+    rm(dt); gc(FALSE)
+  }
+  message(sprintf("[Stage 1] Track=%s candidate universe: %d unique rsIDs across %d traits.", track, length(cand_snps), length(avail)))
+  store <- list()
+  for (tr in avail) {
+    fp <- file.path(clean_dir, paste0(tr, "_clean_", track, ".tsv.gz"))
+    dt <- fread(fp, select = c("SNP", "A1", "A2", "BETA", "SE", "Z", "P", "N"))
+    dt <- dt[SNP %chin% cand_snps & is.finite(BETA) & is.finite(SE) & SE > 0 & is.finite(P)]
+    setkey(dt, SNP)
+    store[[tr]] <- dt
+  }
+  gc(FALSE)
+  store
 }
 
-# Helper: PLINK 1.9 clumping (cached per trait/track/p_thresh)
-clump_cache <- new.env(parent = emptyenv())
+load_gwas <- function(trait, track = "full") {
+  gwas_store[[trait]]
+}
 clump_trait <- function(trait, track = "full", p_thresh = 5e-8) {
   key <- paste0(trait, "__", track, "__", p_thresh)
   if (exists(key, envir = clump_cache)) return(get(key, envir = clump_cache))
@@ -259,40 +282,17 @@ run_mr_pair <- function(exp_trait, out_trait, track = "full", p_thresh = 5e-8, d
   )
 }
 
-message("=== Stage 1A: Bidirectional Two-Sample MR (full & noAPOE) ===")
+message("=== Stage 1A & 1B: Bidirectional Two-Sample MR & Block-Wise MVMR (per track, low RAM) ===")
 mr_rows <- list()
 idx <- 1L
-for (track in c("full", "noAPOE")) {
-  for (slp in sleep_traits) {
-    # Determine whether exploratory 5e-6 is needed (if <3 GWS IVs)
-    gws_n <- length(clump_trait(slp, track, 5e-8))
-    p_list <- if (gws_n < 3) c(5e-8, 5e-6) else c(5e-8)
+mvmr_rows <- list()
+midx <- 1L
+mvmr_sleep <- c(
+  "Chronotype_Jones2019", "Daytime_Nap_Dashti2021", "Sleep_Duration_Dashti2019",
+  "Insomnia_Watanabe2022", "OSA_FinnGen_R12", "Accel_SleepFrag_Jones2019",
+  "Accel_SleepDur_Jones2019", "Accel_L5Timing_Jones2019"
+)
 
-    for (out in c(ad_outcomes, survival_trait)) {
-      dir_lbl <- if (out == survival_trait) "survival_forward" else "forward"
-      for (pt in p_list) {
-        r <- run_mr_pair(slp, out, track, pt, dir_lbl)
-        if (!is.null(r)) { mr_rows[[idx]] <- r; idx <- idx + 1L }
-      }
-    }
-  }
-  # Reverse MR: AD/Core1 & Lifespan -> Sleep
-  for (ad in c(ad_outcomes, survival_trait)) {
-    dir_lbl <- if (ad == survival_trait) "survival_reverse" else "reverse"
-    for (slp in sleep_traits) {
-      r <- run_mr_pair(ad, slp, track, 5e-8, dir_lbl)
-      if (!is.null(r)) { mr_rows[[idx]] <- r; idx <- idx + 1L }
-    }
-  }
-}
-
-mr_df <- rbindlist(mr_rows, fill = TRUE)
-# Compute BH-FDR within each (direction, track, p_thresh)
-mr_df[, ivw_fdr := p.adjust(ivw_p, method = "BH"), by = .(direction, track, p_thresh)]
-fwrite(mr_df, file.path(out_dir, "Stage1_Bidirectional_MR_Results.csv"))
-message(sprintf("[Stage 1A] Saved %d MR pair results.", nrow(mr_df)))
-
-message("=== Stage 1B: Block-Wise MVMR (Psych/Metab, Vascular/SVD, Lipids) ===")
 run_mvmr_block <- function(block_name, exp_traits, out_trait, track = "full") {
   dts <- lapply(exp_traits, function(tr) load_gwas(tr, track))
   out_dt <- load_gwas(out_trait, track)
@@ -357,9 +357,9 @@ run_mvmr_block <- function(block_name, exp_traits, out_trait, track = "full") {
   gencov_list <- phenocov_mvmr(p_cov, seBXG)
   r_in <- format_mvmr(BXGs = BXG, BYG = BYG, seBXGs = seBXG, seBYG = seBYG, RSID = snps_ok)
 
-  sres <- tryCatch(strength_mvmr(r_input = r_in, gencov = gencov_list), error = function(e) NULL)
-  pres <- tryCatch(pleiotropy_mvmr(r_input = r_in, gencov = gencov_list), error = function(e) NULL)
-  ires <- tryCatch(ivw_mvmr(r_input = r_in, gencov = gencov_list), error = function(e) NULL)
+  sres <- tryCatch(suppressMessages(strength_mvmr(r_input = r_in, gencov = gencov_list)), error = function(e) NULL)
+  pres <- tryCatch(suppressMessages(pleiotropy_mvmr(r_input = r_in, gencov = gencov_list)), error = function(e) NULL)
+  ires <- tryCatch(suppressMessages(ivw_mvmr(r_input = r_in, gencov = gencov_list)), error = function(e) NULL)
   if (is.null(ires)) return(NULL)
 
   f_vals <- if (!is.null(sres)) as.numeric(sres[1, ]) else rep(NA_real_, k)
@@ -382,16 +382,27 @@ run_mvmr_block <- function(block_name, exp_traits, out_trait, track = "full") {
   )
 }
 
-# Run MVMR blocks for high-power sleep anchors + objective traits (on full & noAPOE)
-mvmr_sleep <- c(
-  "Chronotype_Jones2019", "Daytime_Nap_Dashti2021", "Sleep_Duration_Dashti2019",
-  "Insomnia_Watanabe2022", "OSA_FinnGen_R12", "Accel_SleepFrag_Jones2019",
-  "Accel_SleepDur_Jones2019", "Accel_L5Timing_Jones2019"
-)
-
-mvmr_rows <- list()
-midx <- 1L
 for (track in c("full", "noAPOE")) {
+  gwas_store <<- preload_track(track)
+  for (slp in sleep_traits) {
+    gws_n <- length(clump_trait(slp, track, 5e-8))
+    p_list <- if (gws_n < 3) c(5e-8, 5e-6) else c(5e-8)
+
+    for (out in c(ad_outcomes, survival_trait)) {
+      dir_lbl <- if (out == survival_trait) "survival_forward" else "forward"
+      for (pt in p_list) {
+        r <- run_mr_pair(slp, out, track, pt, dir_lbl)
+        if (!is.null(r)) { mr_rows[[idx]] <- r; idx <- idx + 1L }
+      }
+    }
+  }
+  for (ad in c(ad_outcomes, survival_trait)) {
+    dir_lbl <- if (ad == survival_trait) "survival_reverse" else "reverse"
+    for (slp in sleep_traits) {
+      r <- run_mr_pair(ad, slp, track, 5e-8, dir_lbl)
+      if (!is.null(r)) { mr_rows[[idx]] <- r; idx <- idx + 1L }
+    }
+  }
   for (slp in mvmr_sleep) {
     block_defs <- list(
       Block1_PsychMetab = c(slp, "MDD_PGC2025_noUKB", "BMI_Yengo2018"),
@@ -405,7 +416,13 @@ for (track in c("full", "noAPOE")) {
       }
     }
   }
+  gwas_store <<- list(); gc(FALSE)
 }
+
+mr_df <- rbindlist(mr_rows, fill = TRUE)
+mr_df[, ivw_fdr := p.adjust(ivw_p, method = "BH"), by = .(direction, track, p_thresh)]
+fwrite(mr_df, file.path(out_dir, "Stage1_Bidirectional_MR_Results.csv"))
+message(sprintf("[Stage 1A] Saved %d MR pair results.", nrow(mr_df)))
 
 mvmr_df <- rbindlist(mvmr_rows, fill = TRUE)
 fwrite(mvmr_df, file.path(out_dir, "Stage1_BlockWise_MVMR_Results.csv"))
