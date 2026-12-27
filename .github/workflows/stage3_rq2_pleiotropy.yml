@@ -72,7 +72,7 @@ jobs:
             done
             return 1
           }
-          rclone_retry "gdrive:" work/ref/ "1hrKU4Cxn-hu1EF3fM91Zn_gIh-4V0XaX" "--include g1000_eur.*"
+          rclone_retry "gdrive:" work/ref/ "1hrKU4Cxn-hu1EF3fM91Zn_gIh-4V0XaX" "--include g1000_eur.* --include w_hm3.snplist"
           rclone_retry "gdrive:" work/power_gate/ "1mUrwbHI8EzVjCnAYiiAoJh5ygAcJ8H9n" "--include Stage0_5_LDSC_Overlap_Intercepts_full.csv" || true
           rclone_retry "gdrive:" work/clean/ "1dlTgFpsbKSsuYRece4DGnkYNnYHC_bgV" "--include *_clean_full.tsv.gz"
 
