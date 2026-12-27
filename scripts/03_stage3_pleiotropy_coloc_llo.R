@@ -48,13 +48,23 @@ dir.create(lava_ss_dir, recursive = TRUE, showWarnings = FALSE)
 
 avail_traits <- character(0)
 ss_paths <- character(0)
+bim_bp <- bim[!duplicated(bim[, .(CHR37, BP37)])]
+setkey(bim_bp, CHR37, BP37)
+
 for (tr in lava_traits) {
   fp <- file.path(clean_dir, paste0(tr, "_clean_full.tsv.gz"))
   if (!file.exists(fp)) next
-  dt <- fread(fp, select = c("SNP", "A1", "A2", "BETA", "SE", "Z", "P", "N", "EAF"))
-  dt <- dt[grepl("^rs", SNP) & is.finite(Z) & is.finite(N) & N > 0]
-  setkey(dt, SNP)
-  m <- merge(dt, bim[, .(SNP, CHR = CHR37, BP = BP37)], by = "SNP")
+  dt <- fread(fp, select = c("SNP", "CHR", "BP", "A1", "A2", "BETA", "SE", "Z", "P", "N", "EAF"))
+  dt <- dt[is.finite(Z) & is.finite(N) & N > 0]
+  rs_frac <- mean(grepl("^rs", head(dt$SNP, 5000)))
+  if (is.finite(rs_frac) && rs_frac >= 0.50) {
+    dt <- dt[grepl("^rs", SNP)]
+    setkey(dt, SNP)
+    m <- merge(dt[, !c("CHR", "BP")], bim[, .(SNP, CHR = CHR37, BP = BP37)], by = "SNP")
+  } else {
+    m <- merge(dt[, !c("SNP")], bim_bp[, .(CHR = CHR37, BP = BP37, SNP)], by = c("CHR", "BP"))
+    m <- m[!duplicated(SNP)]
+  }
   out_ss <- file.path(lava_ss_dir, paste0(tr, ".lava.tsv.gz"))
   fwrite(m[, .(SNP, A1, A2, N, Z, P, CHR, BP, BETA, SE, EAF)], out_ss, sep = "\t")
   avail_traits <- c(avail_traits, tr)
@@ -81,16 +91,21 @@ info_df <- data.frame(
 info_file <- file.path(out_dir, "lava_input_info.txt")
 fwrite(info_df, info_file, sep = "\t")
 
-# Sample overlap matrix from Stage 0.5 LDSC
+# Sample overlap matrix from Stage 0.5 LDSC (pad 0 off-diagonals for traits missing from LDSC e.g. CSF_ptau)
 overlap_file <- NULL
 if (file.exists(ldsc_i_csv)) {
   raw_I <- as.matrix(read.csv(ldsc_i_csv, row.names = 1, check.names = FALSE))
-  if (all(avail_traits %in% rownames(raw_I))) {
-    sub_I <- raw_I[avail_traits, avail_traits, drop = FALSE]
-    d_I <- sqrt(pmax(diag(sub_I), 1e-6))
-    sub_I <- sub_I / outer(d_I, d_I)
-    diag(sub_I) <- 1.0
-    sub_I[sub_I > 1] <- 1.0; sub_I[sub_I < -1] <- -1.0
+  k_av <- length(avail_traits)
+  sub_I <- diag(k_av)
+  rownames(sub_I) <- avail_traits; colnames(sub_I) <- avail_traits
+  present <- intersect(avail_traits, rownames(raw_I))
+  if (length(present) >= 2) {
+    tmp_I <- raw_I[present, present, drop = FALSE]
+    d_I <- sqrt(pmax(diag(tmp_I), 1e-6))
+    tmp_I <- tmp_I / outer(d_I, d_I)
+    diag(tmp_I) <- 1.0
+    tmp_I[tmp_I > 1] <- 1.0; tmp_I[tmp_I < -1] <- -1.0
+    sub_I[present, present] <- tmp_I
     overlap_file <- file.path(out_dir, "lava_overlap_matrix.txt")
     write.table(round(sub_I, 5), overlap_file, quote = FALSE, sep = "\t")
   }
