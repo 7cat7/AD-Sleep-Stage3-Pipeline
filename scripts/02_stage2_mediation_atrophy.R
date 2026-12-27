@@ -204,17 +204,16 @@ run_mr_pair <- function(exp_trait, out_trait, track = "full", p_thresh = 5e-8, s
   )
 }
 
-run_med_mvmr <- function(block_name, exp_traits, out_trait, track = "full") {
-  dts <- lapply(exp_traits, function(tr) load_gwas(tr, track))
-  out_dt <- load_gwas(out_trait, track)
-  if (any(sapply(dts, is.null)) || is.null(out_dt)) return(NULL)
-  names(dts) <- exp_traits
+mvmr_clump_cache <- new.env(parent = emptyenv())
+clump_mvmr_exposures <- function(block_key, dts) {
+  if (exists(block_key, envir = mvmr_clump_cache)) return(get(block_key, envir = mvmr_clump_cache))
   gws_union <- unique(unlist(lapply(dts, function(d) d[P < 5e-8]$SNP)))
-  common_snps <- Reduce(intersect, c(lapply(dts, function(d) d$SNP), list(out_dt$SNP)))
-  cand_snps <- intersect(gws_union, common_snps)
-  k <- length(exp_traits)
-  if (length(cand_snps) < k + 3) return(NULL)
-
+  common_exp <- Reduce(intersect, lapply(dts, function(d) d$SNP))
+  cand_snps <- intersect(gws_union, common_exp)
+  if (length(cand_snps) < length(dts) + 3) {
+    assign(block_key, character(0), envir = mvmr_clump_cache)
+    return(character(0))
+  }
   min_p <- rep(1.0, length(cand_snps))
   for (d in dts) min_p <- pmin(min_p, d[J(cand_snps)]$P, na.rm = TRUE)
   tmp <- tempfile("mvmr_s2_"); dir.create(tmp)
@@ -226,9 +225,22 @@ run_med_mvmr <- function(block_name, exp_traits, out_trait, track = "full") {
     "--clump-snp-field", "SNP", "--clump-field", "P", "--out", out_p
   ), stdout = FALSE, stderr = FALSE)
   cf <- paste0(out_p, ".clumped")
-  if (rc != 0 || !file.exists(cf)) { unlink(tmp, recursive = TRUE); return(NULL) }
-  clumped_snps <- fread(cf)$SNP
+  res <- if (rc == 0 && file.exists(cf)) fread(cf)$SNP else character(0)
   unlink(tmp, recursive = TRUE)
+  assign(block_key, res, envir = mvmr_clump_cache)
+  res
+}
+
+run_med_mvmr <- function(block_name, exp_traits, out_trait, track = "full") {
+  dts <- lapply(exp_traits, function(tr) load_gwas(tr, track))
+  out_dt <- load_gwas(out_trait, track)
+  if (any(sapply(dts, is.null)) || is.null(out_dt)) return(NULL)
+  names(dts) <- exp_traits
+  k <- length(exp_traits)
+
+  block_key <- paste(block_name, track, paste(exp_traits, collapse = "+"), sep = "__")
+  clumped_all <- clump_mvmr_exposures(block_key, dts)
+  clumped_snps <- intersect(clumped_all, out_dt$SNP)
   if (length(clumped_snps) < k + 3) return(NULL)
 
   ref <- dts[[1]][J(clumped_snps)]
