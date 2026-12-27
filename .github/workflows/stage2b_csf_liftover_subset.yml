@@ -6,7 +6,7 @@ on:
 jobs:
   stage2b-csf-subset:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
@@ -43,7 +43,7 @@ jobs:
           chmod 600 ~/.config/rclone/rclone.conf
 
       - name: Pull reference panels, Stage 0.5 intercepts, Stage 2 Step A & GWAS
-        timeout-minutes: 50
+        timeout-minutes: 65
         run: |
           mkdir -p work/clean work/ref work/power_gate work/stage2_mediation work/stage2_csf
           rclone_retry() {
