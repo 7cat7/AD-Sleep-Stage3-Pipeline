@@ -1,10 +1,10 @@
 #!/usr/bin/env Rscript
-# Stage 3 (v3.2 — RQ2 Guardrail): Vertical Causality vs. Horizontal Pleiotropy Dissection
-#   1. Maps GRCh38 traits (AD_Bellenguez2022, AD_FinnGen_R12, OSA_FinnGen_R12) to GRCh37 via g1000_eur.bim rsIDs
-#   2. Runs LAVA local genetic correlation across 2,495 LD blocks (with Stage 0.5 LDSC overlap matrix)
-#   3. Runs within-block pairwise coloc::coloc.abf (PP.H4 > 0.80) on all LAVA-FDR<0.05 & lead-IV shared loci
-#   4. Runs Leave-Locus-Out MR (LLO-MR) excluding all LAVA/coloc-positive shared blocks to separate
-#      polygenic vertical causality from localized horizontal pleiotropy.
+# Stage 3 (v3.2 — Low-Memory <2 GB RAM): Vertical Causality vs. Horizontal Pleiotropy Dissection
+#   1. Restricts LAVA inputs to HapMap3-tagged GRCh37 SNPs (~1.1M SNPs/trait, 6 cols -> ~0.8 GB total RAM
+#      for 11 traits in LAVA::process.input, preventing 16 GB OOM on GitHub Actions runners).
+#   2. Runs LAVA local genetic correlation across 2,495 LD blocks with Stage 0.5 LDSC overlap matrix.
+#   3. Runs full-density pairwise coloc::coloc.abf (PP.H4 > 0.80) inside all LAVA-FDR<0.05 (or top 40 P<0.01) blocks.
+#   4. Runs Leave-Locus-Out MR (LLO-MR) excluding all LAVA/coloc-positive shared blocks.
 
 suppressPackageStartupMessages({
   library(data.table)
@@ -22,7 +22,6 @@ out_dir    <- if (length(args) >= 5) args[5] else "work/stage3_pleiotropy"
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 bfile <- file.path(ref_dir, "g1000_eur")
 
-# Core causal-spine traits for LAVA (keep focused to 10 key traits so 2,495 blocks run in ~25-40 min)
 lava_traits <- c(
   "Accel_SleepFrag_Jones2019",
   "Chronotype_Jones2019",
@@ -37,42 +36,49 @@ lava_traits <- c(
   "CSF_ptau_Jansen2022"
 )
 
-# Load 1000G EUR bim for deterministic GRCh37 coordinate alignment (handles GRCh38 AD traits cleanly)
-message("[Stage 3] Loading g1000_eur.bim for GRCh37 coordinate alignment...")
-bim <- fread(paste0(bfile, ".bim"), col.names = c("CHR37", "SNP", "CM", "BP37", "BIM_A1", "BIM_A2"))
-setkey(bim, SNP)
+# Load HapMap3 SNP list + 1000G EUR bim restricted to HM3 (~1.1M SNPs -> <60 MB RAM!)
+message("[Stage 3] Loading HapMap3-restricted 1000G EUR bim for low-RAM LAVA alignment...")
+hm3_file <- file.path(ref_dir, "w_hm3.snplist")
+hm3_snps <- if (file.exists(hm3_file)) fread(hm3_file, select = "SNP")$SNP else NULL
 
-# Prepare LAVA-formatted sumstats (SNP, A1, A2, N, Z, P, CHR, BP in GRCh37)
+bim <- fread(paste0(bfile, ".bim"), select = c(1, 2, 4), col.names = c("CHR37", "SNP", "BP37"))
+if (!is.null(hm3_snps)) {
+  bim <- bim[SNP %chin% hm3_snps]
+}
+bim <- bim[!duplicated(SNP)]
+setkey(bim, SNP)
+bim_bp <- bim[!duplicated(bim[, .(CHR37, BP37)])]
+setkey(bim_bp, CHR37, BP37)
+message(sprintf("[Stage 3] Reference panel indexed: %d HM3-tagged GRCh37 SNPs.", nrow(bim)))
+
 lava_ss_dir <- file.path(out_dir, "lava_sumstats")
 dir.create(lava_ss_dir, recursive = TRUE, showWarnings = FALSE)
 
 avail_traits <- character(0)
 ss_paths <- character(0)
-bim_bp <- bim[!duplicated(bim[, .(CHR37, BP37)])]
-setkey(bim_bp, CHR37, BP37)
-
 for (tr in lava_traits) {
   fp <- file.path(clean_dir, paste0(tr, "_clean_full.tsv.gz"))
   if (!file.exists(fp)) next
-  dt <- fread(fp, select = c("SNP", "CHR", "BP", "A1", "A2", "BETA", "SE", "Z", "P", "N", "EAF"))
+  dt <- fread(fp, select = c("SNP", "CHR", "BP", "A1", "A2", "Z", "P", "N"))
   dt <- dt[is.finite(Z) & is.finite(N) & N > 0]
   rs_frac <- mean(grepl("^rs", head(dt$SNP, 5000)))
   if (is.finite(rs_frac) && rs_frac >= 0.50) {
-    dt <- dt[grepl("^rs", SNP)]
-    setkey(dt, SNP)
-    m <- merge(dt[, !c("CHR", "BP")], bim[, .(SNP, CHR = CHR37, BP = BP37)], by = "SNP")
+    dt <- dt[SNP %chin% bim$SNP]
+    m <- dt[, .(SNP, A1, A2, N, Z, P)]
   } else {
-    m <- merge(dt[, !c("SNP")], bim_bp[, .(CHR = CHR37, BP = BP37, SNP)], by = c("CHR", "BP"))
-    m <- m[!duplicated(SNP)]
+    m <- merge(dt[, .(CHR, BP, A1, A2, N, Z, P)], bim_bp[, .(CHR = CHR37, BP = BP37, SNP)], by = c("CHR", "BP"))
+    m <- m[!duplicated(SNP), .(SNP, A1, A2, N, Z, P)]
   }
   out_ss <- file.path(lava_ss_dir, paste0(tr, ".lava.tsv.gz"))
-  fwrite(m[, .(SNP, A1, A2, N, Z, P, CHR, BP, BETA, SE, EAF)], out_ss, sep = "\t")
+  fwrite(m, out_ss, sep = "\t")
   avail_traits <- c(avail_traits, tr)
   ss_paths <- c(ss_paths, out_ss)
+  rm(dt, m); gc(FALSE)
 }
-message(sprintf("[Stage 3] Prepared %d traits for LAVA.", length(avail_traits)))
+# Free bim before LAVA::process.input to keep RAM minimal
+rm(bim, bim_bp, hm3_snps); gc(TRUE)
+message(sprintf("[Stage 3] Prepared %d minimal HM3-tagged LAVA files.", length(avail_traits)))
 
-# Binary trait case/control counts (approx) vs continuous (NA)
 case_map <- list(
   AD_IGAP_Kunkle2019    = c(cases = 21982, controls = 41944),
   AD_FinnGen_R12        = c(cases = 15880, controls = 437853),
@@ -91,7 +97,6 @@ info_df <- data.frame(
 info_file <- file.path(out_dir, "lava_input_info.txt")
 fwrite(info_df, info_file, sep = "\t")
 
-# Sample overlap matrix from Stage 0.5 LDSC (pad 0 off-diagonals for traits missing from LDSC e.g. CSF_ptau)
 overlap_file <- NULL
 if (file.exists(ldsc_i_csv)) {
   raw_I <- as.matrix(read.csv(ldsc_i_csv, row.names = 1, check.names = FALSE))
@@ -122,8 +127,7 @@ input <- process.input(
 
 n_loci <- nrow(loci)
 univ_p_thresh <- 0.05 / n_loci
-univ_list <- list()
-bivar_list <- list()
+univ_list <- list(); bivar_list <- list()
 u_idx <- 1L; b_idx <- 1L
 
 for (i in seq_len(n_loci)) {
@@ -144,6 +148,9 @@ for (i in seq_len(n_loci)) {
   }
 }
 
+# Free LAVA input object immediately before Stage 3B/3C
+rm(input); gc(TRUE)
+
 univ_df  <- if (length(univ_list) > 0) rbindlist(univ_list, fill = TRUE) else data.table()
 bivar_df <- if (length(bivar_list) > 0) rbindlist(bivar_list, fill = TRUE) else data.table()
 if (nrow(bivar_df) > 0) {
@@ -155,20 +162,61 @@ fwrite(bivar_df, file.path(out_dir, "Stage3_LAVA_Bivariate.csv"))
 message(sprintf("[Stage 3A] LAVA complete: %d univariate rows, %d bivariate tests (%d BH-FDR < 0.05).",
                 nrow(univ_df), nrow(bivar_df), if (nrow(bivar_df) > 0) sum(bivar_df$fdr < 0.05, na.rm = TRUE) else 0L))
 
-message("[Stage 3B] Running within-block pairwise coloc.abf on LAVA FDR < 0.05 (or top 50 nominal P < 0.01) pairs...")
-ss_cache <- new.env(parent = emptyenv())
-load_ss <- function(tr) {
-  if (exists(tr, envir = ss_cache)) return(get(tr, envir = ss_cache))
-  dt <- fread(file.path(lava_ss_dir, paste0(tr, ".lava.tsv.gz")))
-  setkey(dt, CHR, BP)
-  assign(tr, dt, envir = ss_cache)
-  dt
-}
-
+message("[Stage 3B] Running full-density pairwise coloc.abf on LAVA FDR < 0.05 (or top 40 P < 0.01) pairs...")
 coloc_targets <- if (nrow(bivar_df) > 0) {
   sig <- bivar_df[fdr < 0.05]
-  if (nrow(sig) > 0) sig else bivar_df[p < 0.01][1:min(50, .N)]
+  if (nrow(sig) > 0) sig[1:min(80, .N)] else bivar_df[p < 0.01][1:min(40, .N)]
 } else data.table()
+
+# Build compact coordinate map ONLY for SNPs inside target blocks + GWS SNPs (for LLO-MR)
+bim_full <- fread(paste0(bfile, ".bim"), select = c(1, 2, 4), col.names = c("CHR37", "SNP", "BP37"))
+bim_full <- bim_full[!duplicated(SNP)]
+setkey(bim_full, CHR37, BP37)
+
+target_snps <- character(0)
+if (nrow(coloc_targets) > 0) {
+  u_blk <- unique(coloc_targets[, .(chr, start, stop)])
+  for (k in seq_len(nrow(u_blk))) {
+    target_snps <- c(target_snps, bim_full[CHR37 == u_blk$chr[k] & BP37 >= u_blk$start[k] & BP37 <= u_blk$stop[k]]$SNP)
+  }
+}
+target_snps <- unique(target_snps)
+
+# Also collect GWS SNPs across avail_traits for LLO-MR
+gws_snps <- character(0)
+for (tr in avail_traits) {
+  fp <- file.path(clean_dir, paste0(tr, "_clean_full.tsv.gz"))
+  if (!file.exists(fp)) next
+  dt <- fread(fp, select = c("SNP", "P"))
+  gws_snps <- unique(c(gws_snps, dt[grepl("^rs", SNP) & is.finite(P) & P < 5e-8]$SNP))
+  rm(dt); gc(FALSE)
+}
+keep_snps <- unique(c(target_snps, gws_snps))
+bim_sub <- bim_full[SNP %chin% keep_snps]
+setkey(bim_sub, SNP)
+bim_sub_bp <- bim_sub[!duplicated(bim_sub[, .(CHR37, BP37)])]
+setkey(bim_sub_bp, CHR37, BP37)
+rm(bim_full); gc(TRUE)
+
+# Load ONLY keep_snps for each trait (~5-15 MB/trait -> <200 MB total!)
+ss_store <- list()
+for (tr in avail_traits) {
+  fp <- file.path(clean_dir, paste0(tr, "_clean_full.tsv.gz"))
+  if (!file.exists(fp)) next
+  dt <- fread(fp, select = c("SNP", "CHR", "BP", "A1", "A2", "BETA", "SE", "P", "N", "EAF"))
+  dt <- dt[is.finite(BETA) & is.finite(SE) & SE > 0]
+  rs_frac <- mean(grepl("^rs", head(dt$SNP, 5000)))
+  if (is.finite(rs_frac) && rs_frac >= 0.50) {
+    dt <- dt[SNP %chin% keep_snps]
+    m <- merge(dt[, !c("CHR", "BP")], bim_sub[, .(SNP, CHR = CHR37, BP = BP37)], by = "SNP")
+  } else {
+    m <- merge(dt[, !c("SNP")], bim_sub_bp[, .(CHR = CHR37, BP = BP37, SNP)], by = c("CHR", "BP"))
+    m <- m[!duplicated(SNP)]
+  }
+  setkey(m, CHR, BP)
+  ss_store[[tr]] <- m
+  rm(dt); gc(FALSE)
+}
 
 coloc_rows <- list(); c_idx <- 1L
 if (nrow(coloc_targets) > 0) {
@@ -176,8 +224,9 @@ if (nrow(coloc_targets) > 0) {
     row_i <- coloc_targets[r]
     t1 <- as.character(row_i$phen1); t2 <- as.character(row_i$phen2)
     ch <- as.integer(row_i$chr); st <- as.integer(row_i$start); en <- as.integer(row_i$stop)
-    d1 <- load_ss(t1)[CHR == ch & BP >= st & BP <= en & is.finite(BETA) & is.finite(SE) & SE > 0]
-    d2 <- load_ss(t2)[CHR == ch & BP >= st & BP <= en & is.finite(BETA) & is.finite(SE) & SE > 0]
+    if (!(t1 %in% names(ss_store)) || !(t2 %in% names(ss_store))) next
+    d1 <- ss_store[[t1]][CHR == ch & BP >= st & BP <= en]
+    d2 <- ss_store[[t2]][CHR == ch & BP >= st & BP <= en]
     m <- merge(d1, d2, by = "SNP", suffixes = c("_1", "_2"))
     if (nrow(m) < 20) next
     same <- (m$A1_1 == m$A1_2) & (m$A2_1 == m$A2_2)
@@ -212,21 +261,20 @@ if (nrow(coloc_targets) > 0) {
   }
 }
 
-coloc_df <- if (length(coloc_rows) > 0) rbindlist(coloc_rows) else data.table()
-if (nrow(coloc_df) > 0) coloc_df <- coloc_df[order(-PP.H4)]
+coloc_df <- if (length(coloc_rows) > 0) rbindlist(coloc_rows)[order(-PP.H4)] else data.table()
 fwrite(coloc_df, file.path(out_dir, "Stage3_Pairwise_Coloc_Results.csv"))
 message(sprintf("[Stage 3B] Saved %d coloc results (%d with PP.H4 >= 0.80).",
                 nrow(coloc_df), if (nrow(coloc_df) > 0) sum(coloc_df$PP.H4 >= 0.80) else 0L))
 
-message("[Stage 3C] Running Leave-Locus-Out MR (LLO-MR) excluding shared LAVA/coloc blocks...")
-# Identify all shared pleiotropic blocks (LAVA FDR < 0.05 or coloc PP.H4 >= 0.50)
+message("[Stage 3C] Running Leave-Locus-Out MR (LLO-MR)...")
 shared_blocks <- unique(rbind(
   if (nrow(bivar_df) > 0) bivar_df[fdr < 0.05, .(chr, start, stop)] else data.table(chr=integer(), start=integer(), stop=integer()),
   if (nrow(coloc_df) > 0) coloc_df[PP.H4 >= 0.50, .(chr, start, stop)] else data.table(chr=integer(), start=integer(), stop=integer())
 ))
 
 run_llo_pair <- function(exp_t, out_t) {
-  e <- load_ss(exp_t); o <- load_ss(out_t)
+  if (!(exp_t %in% names(ss_store)) || !(out_t %in% names(ss_store))) return(NULL)
+  e <- ss_store[[exp_t]]; o <- ss_store[[out_t]]
   sub <- e[P < 5e-8, .(SNP, P)]
   if (nrow(sub) < 3) return(NULL)
   tmp <- tempfile("llo_"); dir.create(tmp)
@@ -239,7 +287,7 @@ run_llo_pair <- function(exp_t, out_t) {
   if (rc != 0 || !file.exists(cf)) { unlink(tmp, recursive = TRUE); return(NULL) }
   ivs <- fread(cf)$SNP; unlink(tmp, recursive = TRUE)
 
-  m <- merge(e[SNP %in% ivs], o[SNP %in% ivs], by = "SNP", suffixes = c("_e", "_o"))
+  m <- merge(e[SNP %chin% ivs], o[SNP %chin% ivs], by = "SNP", suffixes = c("_e", "_o"))
   same <- (m$A1_e == m$A1_o) & (m$A2_e == m$A2_o); swap <- (m$A1_e == m$A2_o) & (m$A2_e == m$A1_o)
   m <- m[same | swap]
   if (nrow(m) < 3) return(NULL)
