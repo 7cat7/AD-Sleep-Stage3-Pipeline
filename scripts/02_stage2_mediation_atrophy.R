@@ -56,17 +56,26 @@ all_s2_traits <- unique(c(
   "SBP_Keaton2024", "WMH_BIG40", "LVV_LH_BIG40", "TBV_BrainSegNotVent_BIG40"
 ))
 
-bim_map <- fread(paste0(bfile, ".bim"), select = c(1, 2, 4), col.names = c("CHR", "BIM_RSID", "BP"))
+bim_map <- fread(paste0(bfile, ".bim"), select = c(1, 2, 4, 5, 6), col.names = c("CHR", "BIM_RSID", "BP", "BIM_A1", "BIM_A2"))
 bim_map <- bim_map[!duplicated(bim_map[, .(CHR, BP)])]
 setkey(bim_map, CHR, BP)
 
-map_rsids_if_needed <- function(dt) {
+map_rsids_if_needed <- function(dt, tr_name = "") {
   rs_frac <- mean(grepl("^rs", head(dt$SNP, 5000)))
   if (is.finite(rs_frac) && rs_frac >= 0.50) return(dt)
-  if (!all(c("CHR", "BP") %in% names(dt))) return(dt)
+  if (!all(c("CHR", "BP") %in% names(dt))) return(dt[0])
   m <- merge(dt, bim_map, by = c("CHR", "BP"))
+  if (all(c("A1", "A2") %in% names(m))) {
+    ok_al <- ((m$A1 == m$BIM_A1) & (m$A2 == m$BIM_A2)) | ((m$A1 == m$BIM_A2) & (m$A2 == m$BIM_A1))
+    m <- m[ok_al]
+  }
+  match_frac <- nrow(m) / max(1, nrow(dt))
+  if (match_frac < 0.35) {
+    message(sprintf("[WARN] Skipping %s: GRCh37 (CHR,BP) match rate %.3f < 0.35 (likely GRCh38 without liftover)", tr_name, match_frac))
+    return(dt[0])
+  }
   m[, SNP := BIM_RSID]
-  m[, BIM_RSID := NULL]
+  m[, c("BIM_RSID", "BIM_A1", "BIM_A2") := NULL]
   m[!duplicated(SNP)]
 }
 
