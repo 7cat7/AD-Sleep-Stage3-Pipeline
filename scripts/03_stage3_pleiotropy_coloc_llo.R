@@ -129,7 +129,7 @@ input <- process.input(
   ref.prefix = bfile,
   phenos = avail_traits
 )
-n_common <- length(input$snps)
+n_common <- nrow(input$sum.stats[[1]])
 message(sprintf("[Stage 3A] LAVA::process.input aligned %d common SNPs across %d traits.", n_common, length(avail_traits)))
 if (n_common < 500000) stop(sprintf("FATAL: Only %d common SNPs in LAVA intersection (expected >= 500,000)!", n_common))
 
