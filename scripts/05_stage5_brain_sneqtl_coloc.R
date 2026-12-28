@@ -1,10 +1,12 @@
 #!/usr/bin/env Rscript
 # Stage 5 (v3.2 — RQ3 Translation): Targeted Brain Cell-Type sn-eQTL Colocalization (Bryois et al. 2022, Nat Neurosci)
-# Downloads Bryois 2022 snp_pos.txt (for strict allele harmonization) and ONLY the chromosome-level
-# Bryois 2022 sn-eQTL files (Zenodo 5543735) for chromosomes containing Stage 3 LAVA/coloc-validated
-# shared loci, and runs coloc.abf + allele-harmonized SMR Wald test across all 8 brain cell types:
-#   Astrocytes, Endothelial.cells, Excitatory.neurons, Inhibitory.neurons,
-#   Microglia, Oligodendrocytes, OPCs...COPs, Pericytes.
+# Low-RAM (< 1 GB) architecture: pre-filters 1000G EUR BIM, Bryois snp_pos, GWAS sumstats, and
+# per-chr Bryois sn-eQTL files strictly to SNPs falling inside Stage 3 target loci.
+# Evaluates:
+#   - ALL Stage 3 cross-domain (AD-SLEEP, AD-GLYM, GLYM-SLEEP) LAVA/coloc loci
+#   - ALL Stage 3 GLYM-GLYM strong coloc (PP.H4 >= 0.80) loci (DTI_ALPS <-> CPV_LH)
+#   - Top 12 AD-AD coloc positive-control loci
+# across all 8 brain cell types with strict allele-harmonized SMR Wald tests + BH-FDR.
 
 suppressPackageStartupMessages({
   library(data.table)
@@ -27,27 +29,50 @@ cell_types <- c(
   "Microglia", "Oligodendrocytes", "OPCs...COPs", "Pericytes"
 )
 
-# 1. Select candidate loci from Stage 3 (coloc PP.H4 >= 0.50 or LAVA FDR < 0.05; fallback to top 15 LAVA)
+sleep_set <- c("Accel_SleepFrag_Jones2019", "Chronotype_Jones2019", "Daytime_Nap_Dashti2021", "Insomnia_Watanabe2022")
+glym_set  <- c("DTI_ALPS_Mean_Huang2025", "PVS_WM_Duperron2023", "CPV_LH_BIG40")
+ad_set    <- c("AD_IGAP_Kunkle2019", "AD_FinnGen_R12", "AD_Bellenguez2022")
+get_dom <- function(x) ifelse(x %in% sleep_set, "SLEEP", ifelse(x %in% glym_set, "GLYM", "AD"))
+
+# 1. Build comprehensive target locus list from Stage 3 (cross-domain + GLYM-GLYM H4 + AD-AD controls)
 loci_dt <- data.table()
 if (file.exists(s3_coloc)) {
   c3 <- fread(s3_coloc)
   if (nrow(c3) > 0) {
-    sig_c <- c3[PP.H4 >= 0.50 | lava_fdr < 0.05][order(-PP.H4, lava_p)][1:min(25, .N)]
-    if (nrow(sig_c) > 0) {
-      loci_dt <- rbind(loci_dt, sig_c[, .(chr, start, stop, trait = phen1, partner = phen2, source = "Stage3_Coloc_LAVA")])
-      loci_dt <- rbind(loci_dt, sig_c[, .(chr, start, stop, trait = phen2, partner = phen1, source = "Stage3_Coloc_LAVA")])
+    c3[, d1 := get_dom(phen1)]
+    c3[, d2 := get_dom(phen2)]
+    c3[, pair_cat := paste(pmin(d1, d2), pmax(d1, d2), sep = "-")]
+
+    # A) All cross-domain coloc/LAVA pairs
+    cross_c <- c3[d1 != d2]
+    # B) All GLYM-GLYM strong coloc (PP.H4 >= 0.80)
+    glym_c  <- c3[pair_cat == "GLYM-GLYM" & PP.H4 >= 0.80]
+    # C) Top 12 AD-AD strong coloc positive controls
+    ad_c    <- c3[pair_cat == "AD-AD" & PP.H4 >= 0.80][order(-PP.H4, lava_p)][1:min(12, .N)]
+    sel_c   <- unique(rbindlist(list(cross_c, glym_c, ad_c), fill = TRUE))
+    if (nrow(sel_c) > 0) {
+      loci_dt <- rbind(
+        loci_dt,
+        sel_c[, .(chr, start, stop, trait = phen1, partner = phen2, source = paste0("S3_", pair_cat))],
+        sel_c[, .(chr, start, stop, trait = phen2, partner = phen1, source = paste0("S3_", pair_cat))]
+      )
     }
   }
 }
-if (nrow(loci_dt) < 6 && file.exists(s3_lava)) {
+if (file.exists(s3_lava)) {
   l3 <- fread(s3_lava)
-  if (nrow(l3) > 0) {
-    top_l <- l3[order(p)][1:min(15, .N)]
-    loci_dt <- rbind(
-      loci_dt,
-      top_l[, .(chr, start, stop, trait = phen1, partner = phen2, source = "Stage3_LAVA_Top")],
-      top_l[, .(chr, start, stop, trait = phen2, partner = phen1, source = "Stage3_LAVA_Top")]
-    )
+  if (nrow(l3) > 0 && "fdr" %in% names(l3)) {
+    l3[, d1 := get_dom(phen1)]
+    l3[, d2 := get_dom(phen2)]
+    # Add any remaining cross-domain LAVA FDR < 0.05 loci not in top-80 coloc
+    cross_l <- l3[d1 != d2 & fdr < 0.05][order(p)][1:min(20, .N)]
+    if (nrow(cross_l) > 0) {
+      loci_dt <- rbind(
+        loci_dt,
+        cross_l[, .(chr, start, stop, trait = phen1, partner = phen2, source = "S3_LAVA_CROSS")],
+        cross_l[, .(chr, start, stop, trait = phen2, partner = phen1, source = "S3_LAVA_CROSS")]
+      )
+    }
   }
 }
 if (nrow(loci_dt) > 0) {
@@ -58,15 +83,26 @@ if (nrow(loci_dt) == 0) {
   fwrite(data.table(), file.path(out_dir, "Stage5_Bryois_Brain_sneQTL_Coloc.csv"))
   quit(save = "no", status = 0)
 }
-message(sprintf("[Stage 5] Evaluating %d unique (locus, trait) targets across %d chromosomes.",
-                nrow(loci_dt), length(unique(loci_dt$chr))))
+u_regions <- unique(loci_dt[, .(chr, start, stop)])
+message(sprintf("[Stage 5] Evaluating %d unique (locus, trait) targets across %d regions on %d chromosomes.",
+                nrow(loci_dt), nrow(u_regions), length(unique(loci_dt$chr))))
 
-# 2. Load 1000G EUR BIM for GRCh37 coordinates
-bim <- fread(bim_file, col.names = c("CHR37", "SNP", "CM", "BP37", "A1_B", "A2_B"))
-bim <- bim[!duplicated(SNP)]
-setkey(bim, SNP)
+# 2. Load 1000G EUR BIM and immediately restrict to SNPs inside target regions (~100k SNPs -> < 10 MB!)
+bim <- fread(bim_file, select = c(1, 2, 4), col.names = c("CHR37", "SNP", "BP37"))
+bim <- bim[grepl("^rs", SNP) & !duplicated(SNP)]
+setkey(bim, CHR37, BP37)
+bim_parts <- vector("list", nrow(u_regions))
+for (k in seq_len(nrow(u_regions))) {
+  r <- u_regions[k]
+  bim_parts[[k]] <- bim[CHR37 == r$chr & BP37 >= r$start & BP37 <= r$stop]
+}
+bim_target <- unique(rbindlist(bim_parts), by = "SNP")
+setkey(bim_target, SNP)
+target_snp_vec <- bim_target$SNP
+rm(bim, bim_parts); gc(TRUE)
+message(sprintf("[Stage 5] Restricted BIM universe to %d target-region rsIDs (< 15 MB RAM).", nrow(bim_target)))
 
-# 3. Download Bryois 2022 snp_pos.txt for exact eQTL allele harmonization (effect_allele / other_allele)
+# 3. Download Bryois 2022 snp_pos.txt and immediately filter to target_snp_vec
 snp_pos_path <- file.path(eqtl_dir, "snp_pos.txt")
 if (!file.exists(snp_pos_path) || file.info(snp_pos_path)$size < 1e6) {
   message("[Stage 5] Downloading Bryois 2022 snp_pos.txt for allele harmonization...")
@@ -78,30 +114,31 @@ if (!file.exists(snp_pos_path) || file.info(snp_pos_path)$size < 1e6) {
   if (rc_sp != 0) stop("Failed to download Bryois 2022 snp_pos.txt from Zenodo 5543735")
 }
 snp_pos <- fread(snp_pos_path, select = c("SNP", "effect_allele", "other_allele"))
-snp_pos[, `:=`(
-  EA_EQ = toupper(effect_allele),
-  OA_EQ = toupper(other_allele)
-)]
-snp_pos <- snp_pos[SNP %in% bim$SNP, .(SNP, EA_EQ, OA_EQ)]
-snp_pos <- snp_pos[!duplicated(SNP)]
+snp_pos <- snp_pos[SNP %chin% target_snp_vec]
+snp_pos[, `:=`(EA_EQ = toupper(effect_allele), OA_EQ = toupper(other_allele))]
+snp_pos <- snp_pos[!duplicated(SNP), .(SNP, EA_EQ, OA_EQ)]
 setkey(snp_pos, SNP)
 unlink(snp_pos_path)
-message(sprintf("[Stage 5] Loaded %d Bryois allele-annotated SNPs overlapping 1000G EUR BIM.", nrow(snp_pos)))
+gc(TRUE)
+message(sprintf("[Stage 5] Retained %d Bryois allele-annotated SNPs inside target regions.", nrow(snp_pos)))
 
+# 4. Preload ONLY target-region SNPs for each needed GWAS (~5 MB/trait -> < 60 MB total!)
 gwas_cache <- new.env(parent = emptyenv())
-load_gwas <- function(tr) {
-  if (exists(tr, envir = gwas_cache)) return(get(tr, envir = gwas_cache))
+needed_traits <- unique(loci_dt$trait)
+for (tr in needed_traits) {
   fp <- file.path(clean_dir, paste0(tr, "_clean_full.tsv.gz"))
-  if (!file.exists(fp)) return(NULL)
+  if (!file.exists(fp)) next
   dt <- fread(fp, select = c("SNP", "A1", "A2", "BETA", "SE", "P", "N", "EAF"))
-  dt <- dt[grepl("^rs", SNP) & is.finite(BETA) & is.finite(SE) & SE > 0]
+  dt <- dt[SNP %chin% target_snp_vec & is.finite(BETA) & is.finite(SE) & SE > 0]
   dt[, `:=`(A1 = toupper(A1), A2 = toupper(A2))]
   dt <- dt[!duplicated(SNP)]
-  m <- merge(dt, bim[, .(SNP, CHR = CHR37, BP = BP37)], by = "SNP")
+  m <- merge(dt, bim_target[, .(SNP, CHR = CHR37, BP = BP37)], by = "SNP")
   setkey(m, CHR, BP)
   assign(tr, m, envir = gwas_cache)
-  m
+  rm(dt, m)
 }
+gc(TRUE)
+message(sprintf("[Stage 5] Preloaded compact target-region GWAS slices for %d traits.", length(ls(gwas_cache))))
 
 case_traits <- c(
   "AD_IGAP_Kunkle2019", "AD_FinnGen_R12", "AD_Bellenguez2022",
@@ -111,7 +148,9 @@ res_list <- list(); r_idx <- 1L
 
 for (ch in sort(unique(loci_dt$chr))) {
   sub_loci <- loci_dt[chr == ch]
-  message(sprintf("[Stage 5] Processing chr%d (%d target locus-traits)...", ch, nrow(sub_loci)))
+  chr_snps <- bim_target[CHR37 == ch]$SNP
+  message(sprintf("[Stage 5] Processing chr%d (%d target locus-traits, %d target SNPs)...",
+                  ch, nrow(sub_loci), length(chr_snps)))
   for (ct in cell_types) {
     fname <- sprintf("%s.%d.gz", ct, ch)
     fpath <- file.path(eqtl_dir, fname)
@@ -123,16 +162,14 @@ for (ch in sort(unique(loci_dt$chr))) {
         next
       }
     }
-    # Bryois 2022 columns (headerless 5-col space-separated: gene_id, snp_id, dist_tss, pval, beta)
     eq <- tryCatch(
       fread(fpath, header = FALSE, col.names = c("GENE", "SNP", "DIST_TSS", "EQTL_P", "EQTL_BETA")),
       error = function(e) NULL
     )
-    if (is.null(eq) || nrow(eq) == 0) {
-      unlink(fpath); next
-    }
-    eq <- eq[grepl("^rs", SNP) & is.finite(EQTL_P) & EQTL_P > 0 & EQTL_P < 1 & is.finite(EQTL_BETA)]
-    # Compute SE from beta and P (N ~ 192 individuals in Bryois 2022)
+    unlink(fpath) # free disk immediately
+    if (is.null(eq) || nrow(eq) == 0) next
+    eq <- eq[SNP %chin% chr_snps & is.finite(EQTL_P) & EQTL_P > 0 & EQTL_P < 1 & is.finite(EQTL_BETA)]
+    if (nrow(eq) == 0) { rm(eq); next }
     eq[, EQTL_Z := qnorm(EQTL_P / 2, lower.tail = FALSE) * sign(EQTL_BETA)]
     eq[, EQTL_SE := abs(EQTL_BETA / ifelse(abs(EQTL_Z) > 1e-6, EQTL_Z, NA_real_))]
     eq <- eq[is.finite(EQTL_SE) & EQTL_SE > 0]
@@ -141,21 +178,19 @@ for (ch in sort(unique(loci_dt$chr))) {
 
     for (li in seq_len(nrow(sub_loci))) {
       tr <- sub_loci$trait[li]; st <- sub_loci$start[li]; en <- sub_loci$stop[li]
-      gdt <- load_gwas(tr)
-      if (is.null(gdt)) next
+      if (!exists(tr, envir = gwas_cache)) next
+      gdt <- get(tr, envir = gwas_cache)
       gw <- gdt[CHR == ch & BP >= st & BP <= en]
       if (nrow(gw) < 20) next
       ov <- merge(gw, eq, by = "SNP", allow.cartesian = TRUE)
       if (nrow(ov) < 20) next
 
-      # Strict allele harmonization of eQTL beta to GWAS A1
       same_dir <- (ov$A1 == ov$EA_EQ & ov$A2 == ov$OA_EQ)
       flip_dir <- (ov$A1 == ov$OA_EQ & ov$A2 == ov$EA_EQ)
       ov <- ov[same_dir | flip_dir]
       if (nrow(ov) < 20) next
       ov[A1 == OA_EQ & A2 == EA_EQ, EQTL_BETA := -EQTL_BETA]
 
-      # Test genes with at least one eQTL P < 1e-3 in the locus
       cand_genes <- unique(ov[EQTL_P < 1e-3]$GENE)
       for (g in cand_genes) {
         sub_g <- unique(ov[GENE == g], by = "SNP")
@@ -175,9 +210,14 @@ for (ch in sort(unique(loci_dt$chr))) {
           N = 192, type = "quant"
         )
 
-        cres <- tryCatch(suppressWarnings(coloc.abf(ds_gw, ds_eq)), error = function(e) NULL)
-        if (is.null(cres)) next
-        sm <- cres$summary
+        cr <- tryCatch({
+          out_tmp <- NULL
+          invisible(capture.output(out_tmp <- suppressMessages(suppressWarnings(coloc.abf(ds_gw, ds_eq)))))
+          out_tmp
+        }, error = function(e) NULL)
+        if (is.null(cr)) next
+        sm <- cr$summary
+        rm(cr)
         if (sm["PP.H4.abf"] >= 0.50 || min(sub_g$EQTL_P) < 1e-5) {
           top_i <- which.min(sub_g$EQTL_P)
           smr_b <- sub_g$BETA[top_i] / sub_g$EQTL_BETA[top_i]
@@ -208,7 +248,7 @@ for (ch in sort(unique(loci_dt$chr))) {
         }
       }
     }
-    unlink(fpath) # free disk immediately after each cell-type chr file
+    rm(eq); gc(FALSE)
   }
 }
 
