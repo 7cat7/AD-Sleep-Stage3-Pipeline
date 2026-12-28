@@ -107,10 +107,19 @@ snp_pos_path <- file.path(eqtl_dir, "snp_pos.txt")
 if (!file.exists(snp_pos_path) || file.info(snp_pos_path)$size < 1e6) {
   message("[Stage 5] Downloading Bryois 2022 snp_pos.txt for allele harmonization...")
   rc_sp <- system2("curl", args = c(
-    "-fsSL", "--retry", "5", "--retry-delay", "5",
+    "-fsSL", "--connect-timeout", "20", "--max-time", "180",
+    "--retry", "6", "--retry-delay", "5", "--retry-all-errors",
     "-o", snp_pos_path,
-    "https://zenodo.org/api/records/5543735/files/snp_pos.txt/content"
+    "https://zenodo.org/records/5543735/files/snp_pos.txt?download=1"
   ))
+  if (rc_sp != 0) {
+    rc_sp <- system2("curl", args = c(
+      "-fsSL", "--connect-timeout", "20", "--max-time", "180",
+      "--retry", "4", "--retry-delay", "5", "--retry-all-errors",
+      "-o", snp_pos_path,
+      "https://zenodo.org/api/records/5543735/files/snp_pos.txt/content"
+    ))
+  }
   if (rc_sp != 0) stop("Failed to download Bryois 2022 snp_pos.txt from Zenodo 5543735")
 }
 snp_pos <- fread(snp_pos_path, select = c("SNP", "effect_allele", "other_allele"))
@@ -145,6 +154,7 @@ case_traits <- c(
   "Insomnia_Watanabe2022", "PVS_WM_Duperron2023", "OSA_FinnGen_R12"
 )
 res_list <- list(); r_idx <- 1L
+dl_ok <- 0L; dl_fail <- 0L
 
 for (ch in sort(unique(loci_dt$chr))) {
   sub_loci <- loci_dt[chr == ch]
@@ -154,14 +164,32 @@ for (ch in sort(unique(loci_dt$chr))) {
   for (ct in cell_types) {
     fname <- sprintf("%s.%d.gz", ct, ch)
     fpath <- file.path(eqtl_dir, fname)
-    url   <- sprintf("https://zenodo.org/api/records/5543735/files/%s/content", fname)
+    url1  <- sprintf("https://zenodo.org/records/5543735/files/%s?download=1", fname)
+    url2  <- sprintf("https://zenodo.org/api/records/5543735/files/%s/content", fname)
     if (!file.exists(fpath)) {
-      rc <- system2("curl", args = c("-fsSL", "--retry", "5", "--retry-delay", "5", "-o", fpath, url))
+      Sys.sleep(1.0) # polite pacing to avoid Zenodo 504/429 gateway throttling
+      rc <- system2("curl", args = c(
+        "-fsSL", "--connect-timeout", "15", "--max-time", "60",
+        "--retry", "4", "--retry-delay", "5", "--retry-all-errors",
+        "-o", fpath, url1
+      ))
       if (rc != 0 || !file.exists(fpath) || file.info(fpath)$size < 1000) {
-        message(sprintf("  [WARN] Failed to download %s; skipping.", fname))
+        unlink(fpath)
+        Sys.sleep(3.0)
+        rc <- system2("curl", args = c(
+          "-fsSL", "--connect-timeout", "15", "--max-time", "60",
+          "--retry", "3", "--retry-delay", "5", "--retry-all-errors",
+          "-o", fpath, url2
+        ))
+      }
+      if (rc != 0 || !file.exists(fpath) || file.info(fpath)$size < 1000) {
+        unlink(fpath)
+        dl_fail <- dl_fail + 1L
+        message(sprintf("  [WARN] Failed to download %s after retries; skipping.", fname))
         next
       }
     }
+    dl_ok <- dl_ok + 1L
     eq <- tryCatch(
       fread(fpath, header = FALSE, col.names = c("GENE", "SNP", "DIST_TSS", "EQTL_P", "EQTL_BETA")),
       error = function(e) NULL
@@ -257,8 +285,8 @@ if (nrow(out_dt) > 0) {
   out_dt[, smr_fdr := signif(p.adjust(smr_p, method = "BH"), 3)]
 }
 fwrite(out_dt, file.path(out_dir, "Stage5_Bryois_Brain_sneQTL_Coloc.csv"))
-message(sprintf("[Stage 5] Done. Saved %d brain sn-eQTL coloc results (%d strong PP.H4 >= 0.80, %d suggestive PP.H4 >= 0.50).",
-                nrow(out_dt),
+message(sprintf("[Stage 5] Done. Downloads: %d OK / %d failed. Saved %d brain sn-eQTL coloc results (%d strong PP.H4 >= 0.80, %d suggestive PP.H4 >= 0.50).",
+                dl_ok, dl_fail, nrow(out_dt),
                 if (nrow(out_dt) > 0) sum(out_dt$PP.H4 >= 0.80) else 0L,
                 if (nrow(out_dt) > 0) sum(out_dt$PP.H4 >= 0.50) else 0L))
 if (nrow(out_dt) > 0) print(out_dt[1:min(30, .N)])
