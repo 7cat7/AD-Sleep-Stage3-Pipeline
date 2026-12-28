@@ -103,7 +103,7 @@ jobs:
           exit 1
 
       - name: Run Stage 2B CSF Core 1 MR, MVMR & Linear Mediation Subset
-        timeout-minutes: 45
+        timeout-minutes: 110
         env:
           R_LIBS_USER: ~/R/library
         run: |
