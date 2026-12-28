@@ -6,7 +6,7 @@ on:
 jobs:
   stage5-rq3-eqtl:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
 
@@ -77,7 +77,7 @@ jobs:
           ls -lh work/clean/
 
       - name: Run Stage 5 Bryois 2022 Brain sn-eQTL Coloc & SMR
-        timeout-minutes: 120
+        timeout-minutes: 240
         env:
           R_LIBS_USER: ~/R/library
         run: |
