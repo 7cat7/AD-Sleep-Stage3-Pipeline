@@ -102,25 +102,44 @@ target_snp_vec <- bim_target$SNP
 rm(bim, bim_parts); gc(TRUE)
 message(sprintf("[Stage 5] Restricted BIM universe to %d target-region rsIDs (< 15 MB RAM).", nrow(bim_target)))
 
-# 3. Download Bryois 2022 snp_pos.txt and immediately filter to target_snp_vec
-snp_pos_path <- file.path(eqtl_dir, "snp_pos.txt")
-if (!file.exists(snp_pos_path) || file.info(snp_pos_path)$size < 1e6) {
-  message("[Stage 5] Downloading Bryois 2022 snp_pos.txt for allele harmonization...")
-  rc_sp <- system2("curl", args = c(
-    "-fsSL", "--connect-timeout", "20", "--max-time", "180",
-    "--retry", "6", "--retry-delay", "5", "--retry-all-errors",
-    "-o", snp_pos_path,
-    "https://zenodo.org/records/5543735/files/snp_pos.txt?download=1"
-  ))
-  if (rc_sp != 0) {
-    rc_sp <- system2("curl", args = c(
-      "-fsSL", "--connect-timeout", "20", "--max-time", "180",
-      "--retry", "4", "--retry-delay", "5", "--retry-all-errors",
-      "-o", snp_pos_path,
-      "https://zenodo.org/api/records/5543735/files/snp_pos.txt/content"
+# Robust resumable downloader for Zenodo (supports Accept-Ranges: bytes, NO hard --max-time cutoff!)
+download_zenodo_resumable <- function(fname, dest_path, verify_gzip = FALSE, max_attempts = 10L) {
+  urls <- c(
+    sprintf("https://zenodo.org/records/5543735/files/%s?download=1", fname),
+    sprintf("https://zenodo.org/api/records/5543735/files/%s/content", fname)
+  )
+  for (att in seq_len(max_attempts)) {
+    u <- urls[((att - 1L) %% 2L) + 1L]
+    if (att > 1L) Sys.sleep(min(30, 4 * att))
+    rc <- system2("curl", args = c(
+      "-fsSL", "-C", "-",
+      "--connect-timeout", "20",
+      "--speed-limit", "5000", "--speed-time", "45",
+      "-o", dest_path, u
     ))
+    if (rc == 0 && file.exists(dest_path) && file.info(dest_path)$size >= 1000) {
+      if (!verify_gzip) return(TRUE)
+      gz_ok <- system2("gzip", args = c("-t", dest_path)) == 0
+      if (gz_ok) return(TRUE)
+      message(sprintf("  [WARN] %s failed gzip -t on attempt %d; removing corrupt partial file.", fname, att))
+      unlink(dest_path)
+    } else if (rc == 33 || rc == 22) {
+      # HTTP 416 range error (33) or HTTP 4xx/5xx (22): if tiny error body, clear it
+      if (file.exists(dest_path) && file.info(dest_path)$size < 10000) unlink(dest_path)
+    }
   }
-  if (rc_sp != 0) stop("Failed to download Bryois 2022 snp_pos.txt from Zenodo 5543735")
+  unlink(dest_path)
+  FALSE
+}
+
+# 3. Download Bryois 2022 snp_pos.txt with byte-range resume (204 MB @ ~0.9 MB/s -> ~220s, never cut off)
+snp_pos_path <- file.path(eqtl_dir, "snp_pos.txt")
+if (!file.exists(snp_pos_path) || file.info(snp_pos_path)$size < 1e8) {
+  message("[Stage 5] Downloading Bryois 2022 snp_pos.txt (204 MB) with byte-range resume...")
+  ok_sp <- download_zenodo_resumable("snp_pos.txt", snp_pos_path, verify_gzip = FALSE, max_attempts = 12L)
+  if (!ok_sp || file.info(snp_pos_path)$size < 1e8) {
+    stop("Failed to download complete Bryois 2022 snp_pos.txt from Zenodo 5543735")
+  }
 }
 snp_pos <- fread(snp_pos_path, select = c("SNP", "effect_allele", "other_allele"))
 snp_pos <- snp_pos[SNP %chin% target_snp_vec]
@@ -164,28 +183,12 @@ for (ch in sort(unique(loci_dt$chr))) {
   for (ct in cell_types) {
     fname <- sprintf("%s.%d.gz", ct, ch)
     fpath <- file.path(eqtl_dir, fname)
-    url1  <- sprintf("https://zenodo.org/records/5543735/files/%s?download=1", fname)
-    url2  <- sprintf("https://zenodo.org/api/records/5543735/files/%s/content", fname)
     if (!file.exists(fpath)) {
-      Sys.sleep(1.0) # polite pacing to avoid Zenodo 504/429 gateway throttling
-      rc <- system2("curl", args = c(
-        "-fsSL", "--connect-timeout", "15", "--max-time", "60",
-        "--retry", "4", "--retry-delay", "5", "--retry-all-errors",
-        "-o", fpath, url1
-      ))
-      if (rc != 0 || !file.exists(fpath) || file.info(fpath)$size < 1000) {
-        unlink(fpath)
-        Sys.sleep(3.0)
-        rc <- system2("curl", args = c(
-          "-fsSL", "--connect-timeout", "15", "--max-time", "60",
-          "--retry", "3", "--retry-delay", "5", "--retry-all-errors",
-          "-o", fpath, url2
-        ))
-      }
-      if (rc != 0 || !file.exists(fpath) || file.info(fpath)$size < 1000) {
-        unlink(fpath)
+      Sys.sleep(1.5) # polite pacing to avoid Zenodo 504/429 gateway throttling
+      ok_dl <- download_zenodo_resumable(fname, fpath, verify_gzip = TRUE, max_attempts = 8L)
+      if (!ok_dl) {
         dl_fail <- dl_fail + 1L
-        message(sprintf("  [WARN] Failed to download %s after retries; skipping.", fname))
+        message(sprintf("  [WARN] Failed to download %s after 8 resumable attempts; skipping.", fname))
         next
       }
     }
@@ -278,6 +281,13 @@ for (ch in sort(unique(loci_dt$chr))) {
     }
     rm(eq); gc(FALSE)
   }
+  # Checkpoint partial CSV after every chromosome
+  if (length(res_list) > 0) {
+    tmp_out <- rbindlist(res_list)[order(-PP.H4, smr_p)]
+    fwrite(tmp_out, file.path(out_dir, "Stage5_Bryois_Brain_sneQTL_Coloc.csv"))
+  }
+  message(sprintf("  [Stage 5] Finished chr%d (cumulative downloads: %d OK / %d fail, hits=%d)",
+                  ch, dl_ok, dl_fail, length(res_list)))
 }
 
 out_dt <- if (length(res_list) > 0) rbindlist(res_list)[order(-PP.H4, smr_p)] else data.table()
